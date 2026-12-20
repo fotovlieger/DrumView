@@ -283,6 +283,7 @@ let roster = null;
 let midiAccess = null;
 let wakeLock = null;
 let bpm = DEFAULT_BPM;
+let lastFileHandle = null;
 
 function parseHit(data) {
   if (!data || data.length < 3) return null;
@@ -344,7 +345,7 @@ function buildSession(ring, drums, tempo) {
     for (let i = 0; i < ring.count; i++) {
       const idx = ring.slot(i);
       events.push({
-        t: Math.round((ring.times[idx] - first) * 1000) / 1000,
+        t: Math.round(ring.times[idx] - first),
         note: ring.notes[idx],
         vel: ring.vels[idx]
       });
@@ -950,13 +951,82 @@ function addDrum() {
   }
 }
 
+function rememberFileHandle(handle) {
+  lastFileHandle = handle;
+  try {
+    const request = indexedDB.open("drumview", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("handles");
+    request.onerror = () => {};
+    request.onsuccess = () => {
+      const db = request.result;
+      try {
+        const tx = db.transaction("handles", "readwrite");
+        tx.objectStore("handles").put(handle, "last");
+        tx.oncomplete = () => db.close();
+        tx.onerror = () => db.close();
+      } catch (_) {
+        db.close();
+      }
+    };
+  } catch (_) {}
+}
+
+function restoreLastFileHandle() {
+  try {
+    const request = indexedDB.open("drumview", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("handles");
+    request.onerror = () => {};
+    request.onsuccess = () => {
+      const db = request.result;
+      try {
+        const tx = db.transaction("handles", "readonly");
+        const get = tx.objectStore("handles").get("last");
+        get.onsuccess = () => {
+          if (get.result) lastFileHandle = get.result;
+          db.close();
+        };
+        get.onerror = () => db.close();
+      } catch (_) {
+        db.close();
+      }
+    };
+  } catch (_) {}
+}
+
+async function pickFileToSave(options) {
+  if (lastFileHandle) {
+    try {
+      return await window.showSaveFilePicker({ ...options, startIn: lastFileHandle });
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+      lastFileHandle = null;
+    }
+  }
+  return window.showSaveFilePicker(options);
+}
+
+async function pickFileToOpen(options) {
+  if (lastFileHandle) {
+    try {
+      const [handle] = await window.showOpenFilePicker({ ...options, startIn: lastFileHandle });
+      return handle;
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+      lastFileHandle = null;
+    }
+  }
+  const [handle] = await window.showOpenFilePicker(options);
+  return handle;
+}
+
 async function saveTextFile(fileName, text, types) {
   if (window.showSaveFilePicker) {
     try {
-      const handle = await window.showSaveFilePicker({ suggestedName: fileName, types });
+      const handle = await pickFileToSave({ suggestedName: fileName, types });
       const writable = await handle.createWritable();
       await writable.write(text);
       await writable.close();
+      rememberFileHandle(handle);
       return handle.name || fileName;
     } catch (err) {
       if (err && err.name === "AbortError") return null;
@@ -978,7 +1048,7 @@ async function openTextFile(types, fallbackInput) {
   if (window.showOpenFilePicker) {
     let handle;
     try {
-      [handle] = await window.showOpenFilePicker({ multiple: false, types });
+      handle = await pickFileToOpen({ multiple: false, types });
     } catch (err) {
       if (err && err.name === "AbortError") return null;
       fallbackInput.click();
@@ -986,7 +1056,9 @@ async function openTextFile(types, fallbackInput) {
     }
     try {
       const file = await handle.getFile();
-      return { text: await file.text(), name: file.name };
+      const text = await file.text();
+      rememberFileHandle(handle);
+      return { text, name: file.name };
     } catch (err) {
       setStatus("Could not read file" + (err && err.message ? ": " + err.message : "."), true);
       return null;
@@ -1029,9 +1101,16 @@ function importSessionText(raw, fileName) {
   return true;
 }
 
+function sessionFileName() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return "DrumSession_" + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) +
+    "_" + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds()) + ".js";
+}
+
 async function saveSession() {
   const data = buildSession(eventRing, roster.drums, bpm);
-  const savedName = await saveTextFile("DrumSession.js", JSON.stringify(data, null, 2), SESSION_FILE_TYPES);
+  const savedName = await saveTextFile(sessionFileName(), JSON.stringify(data, null, 2), SESSION_FILE_TYPES);
   if (savedName) lastEl.textContent = "Saved session to " + savedName;
 }
 
@@ -1336,8 +1415,8 @@ function selftest() {
   check("drums-file-empty", parseDrumsFile("[]").length === 0);
   check("drums-file-invalid", parseDrumsFile("{}") === null && parseDrumsFile("bad") === null);
   const testSessionRing = new EventRing(8, MAX_EVENT_AGE_MS);
-  testSessionRing.push(5000, 36, 100);
-  testSessionRing.push(5750, 38, 90);
+  testSessionRing.push(5000.4, 36, 100);
+  testSessionRing.push(5750.7, 38, 90);
   const testSession = buildSession(testSessionRing, defaultDrums(), 80);
   check("session-build", testSession.bpm === 80 && testSession.events.length === 2 && testSession.events[0].t === 0 && testSession.events[1].t === 750);
   const parsedSession = parseSessionFile(JSON.stringify({ bpm: 90, drums: [{ id: 1, name: "snare", note: 38, enabled: true }], events: [{ t: 1000, note: 38, vel: 100 }, { t: 1500, note: 36, vel: 80 }] }));
@@ -1481,6 +1560,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && midiAccess && !wakeLock) requestWakeLock();
 });
 
+restoreLastFileHandle();
 const initialSettings = SettingsStore.load();
 setBpm(initialSettings.bpm, false);
 roster = new DrumRoster(initialSettings.drums, initialSettings.selectedDrumId);
