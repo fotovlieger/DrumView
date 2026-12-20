@@ -201,6 +201,8 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
     <button id="reconnectBtn" type="button" disabled>Reconnect</button>
     <button id="pauseBtn" type="button">Pause</button>
     <button id="clearBtn" type="button">Clear</button>
+    <button id="saveSessionBtn" type="button">Save session</button>
+    <button id="loadSessionBtn" type="button">Load session</button>
     <button id="settingsBtn" type="button">Settings</button>
     <label class="bpm">BPM <input id="bpmInput" type="number" inputmode="numeric" min="20" max="400" step="1" value="80" aria-label="Tempo in BPM"></label>
     <button id="zoomInBtn" type="button" aria-label="Zoom in time">+</button>
@@ -228,6 +230,7 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
   <div id="drumList" class="drum-list"></div>
   <input id="importDrumsInput" type="file" accept=".js,.json,application/json,text/javascript" hidden>
 </dialog>
+<input id="loadSessionInput" type="file" accept=".js,.json,application/json,text/javascript" hidden>
 <script>
 const MIN_SPAN = 0.5;
 const MAX_SPAN = 120;
@@ -245,11 +248,17 @@ const WINDOW_SETTINGS_PREFIX = "drumview.settings:";
 const DRUM_FILE_TYPES = [
   { description: "Drum mapping", accept: { "application/json": [".json"], "text/javascript": [".js"] } }
 ];
+const SESSION_FILE_TYPES = [
+  { description: "DrumView session", accept: { "application/json": [".json"], "text/javascript": [".js"] } }
+];
 
 const startBtn = document.getElementById("startBtn");
 const reconnectBtn = document.getElementById("reconnectBtn");
 const pauseBtn = document.getElementById("pauseBtn");
 const clearBtn = document.getElementById("clearBtn");
+const saveSessionBtn = document.getElementById("saveSessionBtn");
+const loadSessionBtn = document.getElementById("loadSessionBtn");
+const loadSessionInput = document.getElementById("loadSessionInput");
 const settingsBtn = document.getElementById("settingsBtn");
 const settingsDialog = document.getElementById("settingsDialog");
 const drumListEl = document.getElementById("drumList");
@@ -326,6 +335,50 @@ function parseDrumsFile(raw) {
   }
   if (!Array.isArray(data)) return null;
   return normalizeDrums(data);
+}
+
+function buildSession(ring, drums, tempo) {
+  const events = [];
+  if (ring.count) {
+    const first = ring.timeAt(0);
+    for (let i = 0; i < ring.count; i++) {
+      const idx = ring.slot(i);
+      events.push({
+        t: Math.round((ring.times[idx] - first) * 1000) / 1000,
+        note: ring.notes[idx],
+        vel: ring.vels[idx]
+      });
+    }
+  }
+  return { format: "drumview-session", version: 1, bpm: tempo, drums, events };
+}
+
+function parseSessionFile(raw) {
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch (_) {
+    return null;
+  }
+  if (!data || typeof data !== "object" || !Array.isArray(data.events)) return null;
+  const events = [];
+  for (const ev of data.events) {
+    if (!ev || typeof ev !== "object") continue;
+    const t = Number(ev.t);
+    const note = ev.note;
+    const vel = Number(ev.vel);
+    if (!Number.isFinite(t) || !Number.isInteger(note) || note < 0 || note > 127 || !Number.isFinite(vel)) continue;
+    events.push({ t, note, vel: Math.max(1, Math.min(127, Math.round(vel))) });
+  }
+  if (data.events.length && !events.length) return null;
+  events.sort((a, b) => a.t - b.t);
+  const offset = events.length ? events[0].t : 0;
+  for (const ev of events) ev.t = Math.max(0, Math.round((ev.t - offset) * 1000) / 1000);
+  return {
+    bpm: Number.isFinite(data.bpm) ? clampBpm(data.bpm) : DEFAULT_BPM,
+    drums: Array.isArray(data.drums) ? normalizeDrums(data.drums) : defaultDrums(),
+    events
+  };
 }
 
 function timeToX(t, t0, spanMs, left, width) {
@@ -666,6 +719,12 @@ class Timeline {
     this.lastEventT = t;
     return t;
   }
+
+  loadSession(origin, lastEventT) {
+    this.origin = origin;
+    this.lastEventT = lastEventT;
+    this.pinnedEnd = null;
+  }
 }
 
 const timeline = new Timeline();
@@ -891,19 +950,16 @@ function addDrum() {
   }
 }
 
-async function exportDrums() {
-  const fileName = "DrumMap.js";
-  const text = JSON.stringify(roster.drums, null, 2);
+async function saveTextFile(fileName, text, types) {
   if (window.showSaveFilePicker) {
     try {
-      const handle = await window.showSaveFilePicker({ suggestedName: fileName, types: DRUM_FILE_TYPES });
+      const handle = await window.showSaveFilePicker({ suggestedName: fileName, types });
       const writable = await handle.createWritable();
       await writable.write(text);
       await writable.close();
-      lastEl.textContent = "Exported " + (handle.name || fileName);
-      return;
+      return handle.name || fileName;
     } catch (err) {
-      if (err && err.name === "AbortError") return;
+      if (err && err.name === "AbortError") return null;
     }
   }
   const blob = new Blob([text], { type: "application/json" });
@@ -915,28 +971,73 @@ async function exportDrums() {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  lastEl.textContent = "Exported " + fileName;
+  return fileName;
 }
 
-async function importDrums() {
+async function openTextFile(types, fallbackInput) {
   if (window.showOpenFilePicker) {
     let handle;
     try {
-      [handle] = await window.showOpenFilePicker({ multiple: false, types: DRUM_FILE_TYPES });
+      [handle] = await window.showOpenFilePicker({ multiple: false, types });
     } catch (err) {
-      if (err && err.name === "AbortError") return;
-      importDrumsInput.click();
-      return;
+      if (err && err.name === "AbortError") return null;
+      fallbackInput.click();
+      return null;
     }
     try {
       const file = await handle.getFile();
-      importDrumsText(await file.text(), file.name);
+      return { text: await file.text(), name: file.name };
     } catch (err) {
-      setStatus("Could not read drum mapping" + (err && err.message ? ": " + err.message : "."), true);
+      setStatus("Could not read file" + (err && err.message ? ": " + err.message : "."), true);
+      return null;
     }
-    return;
   }
-  importDrumsInput.click();
+  fallbackInput.click();
+  return null;
+}
+
+async function exportDrums() {
+  const savedName = await saveTextFile("DrumMap.js", JSON.stringify(roster.drums, null, 2), DRUM_FILE_TYPES);
+  if (savedName) lastEl.textContent = "Exported " + savedName;
+}
+
+async function importDrums() {
+  const file = await openTextFile(DRUM_FILE_TYPES, importDrumsInput);
+  if (file) importDrumsText(file.text, file.name);
+}
+
+function importSessionText(raw, fileName) {
+  const session = parseSessionFile(raw);
+  if (!session) {
+    setStatus("Invalid session file" + (fileName ? " " + fileName : "") + ": expected JSON with events.", true);
+    return false;
+  }
+  if (!timeline.paused) pauseBtn.textContent = timeline.togglePause() ? "Resume" : "Pause";
+  setBpm(session.bpm, false);
+  const previousSelectedId = roster.selectedId;
+  roster = new DrumRoster(session.drums, session.drums.some((drum) => drum.id === previousSelectedId) ? previousSelectedId : null);
+  const liveNow = timeline.now();
+  const lastRel = session.events.length ? session.events[session.events.length - 1].t : 0;
+  const base = liveNow - lastRel;
+  eventRing.clear();
+  for (const ev of session.events) eventRing.push(base + ev.t, ev.note, ev.vel);
+  timeline.loadSession(base, base + lastRel);
+  saveSettings();
+  renderDrumList();
+  updateLearnStatus();
+  lastEl.textContent = "Loaded " + session.events.length + " event(s)" + (fileName ? " from " + fileName : "");
+  return true;
+}
+
+async function saveSession() {
+  const data = buildSession(eventRing, roster.drums, bpm);
+  const savedName = await saveTextFile("DrumSession.js", JSON.stringify(data, null, 2), SESSION_FILE_TYPES);
+  if (savedName) lastEl.textContent = "Saved session to " + savedName;
+}
+
+async function loadSession() {
+  const file = await openTextFile(SESSION_FILE_TYPES, loadSessionInput);
+  if (file) importSessionText(file.text, file.name);
 }
 
 function importDrumsText(raw, fileName) {
@@ -1234,6 +1335,14 @@ function selftest() {
   check("drums-file", fileDrums && fileDrums.length === 1 && fileDrums[0].id === 7 && fileDrums[0].enabled === false);
   check("drums-file-empty", parseDrumsFile("[]").length === 0);
   check("drums-file-invalid", parseDrumsFile("{}") === null && parseDrumsFile("bad") === null);
+  const testSessionRing = new EventRing(8, MAX_EVENT_AGE_MS);
+  testSessionRing.push(5000, 36, 100);
+  testSessionRing.push(5750, 38, 90);
+  const testSession = buildSession(testSessionRing, defaultDrums(), 80);
+  check("session-build", testSession.bpm === 80 && testSession.events.length === 2 && testSession.events[0].t === 0 && testSession.events[1].t === 750);
+  const parsedSession = parseSessionFile(JSON.stringify({ bpm: 90, drums: [{ id: 1, name: "snare", note: 38, enabled: true }], events: [{ t: 1000, note: 38, vel: 100 }, { t: 1500, note: 36, vel: 80 }] }));
+  check("session-parse", parsedSession && parsedSession.bpm === 90 && parsedSession.drums.length === 1 && parsedSession.events.length === 2 && parsedSession.events[0].t === 0 && parsedSession.events[1].t === 500);
+  check("session-invalid", parseSessionFile("{}") === null && parseSessionFile("bad") === null);
   const testRing = new EventRing(8, MAX_EVENT_AGE_MS);
   testRing.push(1000, 36, 100);
   testRing.push(2000, 38, 90);
@@ -1280,6 +1389,18 @@ clearBtn.addEventListener("click", () => {
   eventRing.clear();
   lastEl.textContent = "";
   timeline.resetOrigin();
+});
+saveSessionBtn.addEventListener("click", saveSession);
+loadSessionBtn.addEventListener("click", loadSession);
+loadSessionInput.addEventListener("change", async () => {
+  const file = loadSessionInput.files && loadSessionInput.files[0];
+  loadSessionInput.value = "";
+  if (!file) return;
+  try {
+    importSessionText(await file.text(), file.name);
+  } catch (err) {
+    setStatus("Could not read session" + (err && err.message ? ": " + err.message : "."), true);
+  }
 });
 settingsBtn.addEventListener("click", () => {
   renderDrumList();
