@@ -633,13 +633,22 @@ class Timeline {
     return this.paused ? this.pausedAt - this.pausedTotal : performance.now() - this.pausedTotal;
   }
 
-  togglePause() {
+  togglePause(lastEventTime) {
     if (!this.paused) {
       this.pausedAt = performance.now();
       this.paused = true;
     } else {
       this.pausedTotal += performance.now() - this.pausedAt;
       this.paused = false;
+      this.pinnedEnd = null;
+      if (lastEventTime !== undefined && lastEventTime !== null) {
+        const spanMs = this.spanMs();
+        const now = this.now();
+        if (lastEventTime < now - spanMs) {
+          const targetNow = lastEventTime + Math.min(1000, spanMs * 0.05);
+          this.pausedTotal += now - targetNow;
+        }
+      }
     }
     return this.paused;
   }
@@ -1155,7 +1164,8 @@ function refreshInputs() {
 }
 
 function togglePause() {
-  pauseBtn.textContent = timeline.togglePause() ? "Resume" : "Pause";
+  const lastEventTime = eventRing.count ? eventRing.timeAt(eventRing.count - 1) : null;
+  pauseBtn.textContent = timeline.togglePause(lastEventTime) ? "Resume" : "Pause";
 }
 
 function onMidiMessage(e) {
