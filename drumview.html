@@ -180,6 +180,12 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
   background: #1f6feb;
   border-color: #388bfd;
 }
+.delete-btn {
+  min-height: 32px;
+  padding: 4px 10px;
+  font-size: 16px;
+  line-height: 1;
+}
 </style>
 </head>
 <body>
@@ -279,7 +285,7 @@ function normalizeTime(raw, now) {
 function defaultDrums() {
   return [
     { id: 1, name: "snare", note: 38, enabled: true },
-    { id: 2, name: "open hh", note: 46, enabled: true },
+    { id: 2, name: "closed hh", note: 42, enabled: true },
     { id: 3, name: "kick", note: 36, enabled: true }
   ];
 }
@@ -301,7 +307,7 @@ function normalizeDrums(list) {
       enabled: raw.enabled !== false
     });
   }
-  return result.length ? result : defaultDrums();
+  return result;
 }
 
 function timeToX(t, t0, spanMs, left, width) {
@@ -399,9 +405,16 @@ function loadSettings() {
     if (raw) {
       const data = JSON.parse(raw);
       if (data && typeof data === "object") {
+        const drums = Array.isArray(data.drums) ? normalizeDrums(data.drums) : defaultDrums();
+        for (const drum of drums) {
+          if (drum.name === "open hh" && drum.note === 46 && !drums.some((other) => other !== drum && other.note === 42)) {
+            drum.name = "closed hh";
+            drum.note = 42;
+          }
+        }
         return {
           bpm: Number.isFinite(data.bpm) ? clampBpm(data.bpm) : DEFAULT_BPM,
-          drums: Array.isArray(data.drums) ? normalizeDrums(data.drums) : defaultDrums()
+          drums
         };
       }
     }
@@ -591,7 +604,22 @@ function renderDrumList() {
     learn.textContent = learnDrumId === drum.id ? "Press pad…" : "Learn";
     learn.addEventListener("click", () => toggleLearn(drum.id));
 
-    row.append(enabled, name, note, learn);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "delete-btn";
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", "Delete " + (drum.name || "drum"));
+    remove.addEventListener("click", () => {
+      drums = drums.filter((d) => d.id !== drum.id);
+      if (learnDrumId === drum.id) {
+        learnDrumId = null;
+        updateLearnStatus();
+      }
+      saveSettings();
+      renderDrumList();
+    });
+
+    row.append(enabled, name, note, learn, remove);
     drumListEl.append(row);
   }
 }
@@ -844,11 +872,11 @@ function selftest() {
   check("time-future", normalizeTime(130, 123.4) === 123.4);
   check("time-bad", normalizeTime(NaN, 123.4) === 123.4);
   const startDrums = defaultDrums();
-  check("drums-default", startDrums.length === 3 && startDrums.map((d) => d.name).join(",") === "snare,open hh,kick");
-  check("drums-default-notes", startDrums[0].note === 38 && startDrums[1].note === 46 && startDrums[2].note === 36 && startDrums.every((d) => d.enabled));
+  check("drums-default", startDrums.length === 3 && startDrums.map((d) => d.name).join(",") === "snare,closed hh,kick");
+  check("drums-default-notes", startDrums[0].note === 38 && startDrums[1].note === 42 && startDrums[2].note === 36 && startDrums.every((d) => d.enabled));
   const parsedDrums = normalizeDrums([{ id: 5, name: "kick", note: 36, enabled: false }, { name: "snare", note: 999 }]);
   check("drums-normalize", parsedDrums.length === 2 && parsedDrums[0].id === 5 && parsedDrums[0].enabled === false && parsedDrums[1].note === null && parsedDrums[1].enabled === true && parsedDrums[1].id !== 5);
-  check("drums-empty", normalizeDrums([]).length === 3);
+  check("drums-empty", normalizeDrums([]).length === 0);
   clearEvents();
   pushEvent(1000, 36, 100);
   pushEvent(2000, 38, 90);
