@@ -48,7 +48,7 @@ header {
 }
 button {
   min-height: 40px;
-  padding: 8px 12px;
+  padding: 5px 12px;
   border: 1px solid #30363d;
   border-radius: 6px;
   background: #21262d;
@@ -128,8 +128,8 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 6px;
+  padding: 6px 10px;
   border-bottom: 1px solid #30363d;
 }
 .settings-head h2 {
@@ -139,9 +139,9 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
 .drum-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  max-height: calc(100dvh - 190px);
-  padding: 12px;
+  gap: 2px;
+  max-height: calc(100dvh - 160px);
+  padding: 6px 10px;
   overflow: auto;
 }
 .drum-row {
@@ -183,12 +183,13 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
 .delete-btn,
 .move-btn {
   min-height: 32px;
-  padding: 4px 8px;
+  padding: 5px 8px;
   font-size: 16px;
   line-height: 1;
 }
 .drum-row {
-  padding: 2px 4px;
+  gap: 4px 6px;
+  padding: 1px 4px;
   border-radius: 6px;
 }
 .drum-row.selected { background: rgba(88, 166, 255, 0.14); }
@@ -1085,7 +1086,7 @@ canvas.addEventListener("wheel", (e) => {
 }, { passive: false });
 let drag = null;
 canvas.addEventListener("pointerdown", (e) => {
-  if (e.pointerType === "mouse" && (e.button !== 0 || !e.shiftKey)) return;
+  if (e.pointerType === "mouse" && e.button !== 0) return;
   drag = { id: e.pointerId, x: e.clientX };
   canvas.setPointerCapture(e.pointerId);
 });
