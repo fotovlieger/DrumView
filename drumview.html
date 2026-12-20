@@ -148,7 +148,9 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px 6px;
+  padding: 1px 4px;
+  border-radius: 6px;
 }
 .drum-row input[type="checkbox"] {
   flex: none;
@@ -186,11 +188,6 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
   padding: 5px 8px;
   font-size: 16px;
   line-height: 1;
-}
-.drum-row {
-  gap: 4px 6px;
-  padding: 1px 4px;
-  border-radius: 6px;
 }
 .drum-row.selected { background: rgba(88, 166, 255, 0.14); }
 .drum-row.selected .drum-name { border-color: #388bfd; }
@@ -233,6 +230,7 @@ const MIN_SPAN = 0.5;
 const MAX_SPAN = 120;
 const EVENT_BAR_WIDTH = 3;
 const CM_PX = 96 / 2.54;
+const BEAT_DASH = [2, 4];
 const MAX_EVENT_AGE_MS = 10 * 60 * 1000;
 const MAX_EVENT_COUNT = 1 << 18;
 const BEATS_PER_MEASURE = 4;
@@ -262,27 +260,11 @@ const lastEl = document.getElementById("last");
 const canvas = document.getElementById("graph");
 const ctx = canvas.getContext("2d");
 
-const eventTimes = new Float64Array(MAX_EVENT_COUNT);
-const eventNotes = new Uint8Array(MAX_EVENT_COUNT);
-const eventVels = new Uint8Array(MAX_EVENT_COUNT);
-let eventHead = 0;
-let eventCount = 0;
 const colorCache = new Map();
-let drums = [];
-let nextDrumId = 1;
-let learnDrumId = null;
-let selectedDrumId = null;
-
+let roster = null;
 let midiAccess = null;
 let wakeLock = null;
-let windowSec = 10;
-let lastEventT = 0;
-let paused = false;
-let pausedAt = 0;
-let pausedTotal = 0;
 let bpm = DEFAULT_BPM;
-let timelineStart = null;
-let pinnedViewEnd = null;
 
 function parseHit(data) {
   if (!data || data.length < 3) return null;
@@ -330,75 +312,93 @@ function timeToX(t, t0, spanMs, left, width) {
   return left + ((t - t0) / spanMs) * width;
 }
 
-function ringIndex(i) {
-  const idx = eventHead + i;
-  return idx >= MAX_EVENT_COUNT ? idx - MAX_EVENT_COUNT : idx;
-}
-
-function pushEvent(t, note, vel) {
-  if (eventCount === MAX_EVENT_COUNT) {
-    eventTimes[eventHead] = t;
-    eventNotes[eventHead] = note;
-    eventVels[eventHead] = vel;
-    eventHead = eventHead + 1 === MAX_EVENT_COUNT ? 0 : eventHead + 1;
-    return;
+class EventRing {
+  constructor(capacity, maxAgeMs) {
+    this.capacity = capacity;
+    this.maxAgeMs = maxAgeMs;
+    this.times = new Float64Array(capacity);
+    this.notes = new Uint8Array(capacity);
+    this.vels = new Uint8Array(capacity);
+    this.head = 0;
+    this.count = 0;
   }
-  const idx = ringIndex(eventCount);
-  eventTimes[idx] = t;
-  eventNotes[idx] = note;
-  eventVels[idx] = vel;
-  eventCount++;
-}
 
-function clearEvents() {
-  eventHead = 0;
-  eventCount = 0;
-}
-
-function eventTimeAt(i) {
-  return eventTimes[ringIndex(i)];
-}
-
-function lowerBoundEvent(t) {
-  let lo = 0;
-  let hi = eventCount;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (eventTimeAt(mid) < t) lo = mid + 1;
-    else hi = mid;
+  slot(i) {
+    const idx = this.head + i;
+    return idx >= this.capacity ? idx - this.capacity : idx;
   }
-  return lo;
-}
 
-function upperBoundEvent(t) {
-  let lo = 0;
-  let hi = eventCount;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (eventTimeAt(mid) <= t) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
-function evictEventsBefore(t) {
-  const drop = lowerBoundEvent(t);
-  if (!drop) return;
-  eventHead = (eventHead + drop) % MAX_EVENT_COUNT;
-  eventCount -= drop;
-}
-
-function queryEvents(fromT, toT, note) {
-  const result = [];
-  const end = upperBoundEvent(toT);
-  for (let i = lowerBoundEvent(fromT); i < end; i++) {
-    const idx = ringIndex(i);
-    if (note === undefined || eventNotes[idx] === note) {
-      result.push({ t: eventTimes[idx], note: eventNotes[idx], vel: eventVels[idx] });
+  push(t, note, vel) {
+    if (this.count === this.capacity) {
+      this.times[this.head] = t;
+      this.notes[this.head] = note;
+      this.vels[this.head] = vel;
+      this.head = this.head + 1 === this.capacity ? 0 : this.head + 1;
+      return;
     }
+    const idx = this.slot(this.count);
+    this.times[idx] = t;
+    this.notes[idx] = note;
+    this.vels[idx] = vel;
+    this.count++;
   }
-  return result;
+
+  clear() {
+    this.head = 0;
+    this.count = 0;
+  }
+
+  timeAt(i) {
+    return this.times[this.slot(i)];
+  }
+
+  lowerBound(t) {
+    let lo = 0;
+    let hi = this.count;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.timeAt(mid) < t) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  upperBound(t) {
+    let lo = 0;
+    let hi = this.count;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.timeAt(mid) <= t) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  evictBefore(t) {
+    const drop = this.lowerBound(t);
+    if (!drop) return;
+    this.head = (this.head + drop) % this.capacity;
+    this.count -= drop;
+  }
+
+  evictExpired(liveNow) {
+    this.evictBefore(liveNow - this.maxAgeMs);
+  }
+
+  query(fromT, toT, note) {
+    const result = [];
+    const end = this.upperBound(toT);
+    for (let i = this.lowerBound(fromT); i < end; i++) {
+      const idx = this.slot(i);
+      if (note === undefined || this.notes[idx] === note) {
+        result.push({ t: this.times[idx], note: this.notes[idx], vel: this.vels[idx] });
+      }
+    }
+    return result;
+  }
 }
+
+const eventRing = new EventRing(MAX_EVENT_COUNT, MAX_EVENT_AGE_MS);
 
 function clampBpm(value) {
   return Math.max(MIN_BPM, Math.min(MAX_BPM, value));
@@ -456,32 +456,38 @@ function readStorageSettings(storageName) {
   }
 }
 
-function loadSettings() {
-  const candidates = [readStorageSettings("localStorage"), readStorageSettings("sessionStorage")];
-  try {
-    if (typeof window.name === "string" && window.name.startsWith(WINDOW_SETTINGS_PREFIX)) {
-      candidates.push(parseSettings(window.name.slice(WINDOW_SETTINGS_PREFIX.length)));
+const SettingsStore = {
+  load() {
+    const candidates = [readStorageSettings("localStorage"), readStorageSettings("sessionStorage")];
+    try {
+      if (typeof window.name === "string" && window.name.startsWith(WINDOW_SETTINGS_PREFIX)) {
+        candidates.push(parseSettings(window.name.slice(WINDOW_SETTINGS_PREFIX.length)));
+      }
+    } catch (_) {}
+    let best = null;
+    for (const candidate of candidates) {
+      if (candidate && (!best || candidate.savedAt > best.savedAt)) best = candidate;
     }
-  } catch (_) {}
-  let best = null;
-  for (const candidate of candidates) {
-    if (candidate && (!best || candidate.savedAt > best.savedAt)) best = candidate;
+    if (best) return { bpm: best.bpm, drums: best.drums, selectedDrumId: best.selectedDrumId };
+    return { bpm: DEFAULT_BPM, drums: defaultDrums(), selectedDrumId: null };
+  },
+
+  save(state) {
+    const raw = JSON.stringify({ ...state, savedAt: Date.now() });
+    try {
+      localStorage.setItem(SETTINGS_KEY, raw);
+    } catch (_) {}
+    try {
+      sessionStorage.setItem(SETTINGS_KEY, raw);
+    } catch (_) {}
+    try {
+      window.name = WINDOW_SETTINGS_PREFIX + raw;
+    } catch (_) {}
   }
-  if (best) return { bpm: best.bpm, drums: best.drums, selectedDrumId: best.selectedDrumId };
-  return { bpm: DEFAULT_BPM, drums: defaultDrums(), selectedDrumId: null };
-}
+};
 
 function saveSettings() {
-  const raw = JSON.stringify({ bpm, drums, selectedDrumId, savedAt: Date.now() });
-  try {
-    localStorage.setItem(SETTINGS_KEY, raw);
-  } catch (_) {}
-  try {
-    sessionStorage.setItem(SETTINGS_KEY, raw);
-  } catch (_) {}
-  try {
-    window.name = WINDOW_SETTINGS_PREFIX + raw;
-  } catch (_) {}
+  SettingsStore.save({ bpm, drums: roster.drums, selectedDrumId: roster.selectedId });
 }
 
 function setBpm(value, persist) {
@@ -490,10 +496,6 @@ function setBpm(value, persist) {
   bpmInput.value = String(bpm);
   if (persist) saveSettings();
   return true;
-}
-
-function currentClock() {
-  return paused ? pausedAt - pausedTotal : performance.now() - pausedTotal;
 }
 
 function fitText(context, text, maxWidth) {
@@ -533,28 +535,8 @@ function clampSpan(sec) {
   return Math.max(MIN_SPAN, Math.min(MAX_SPAN, sec));
 }
 
-function updateSpanLabel() {
-  spanLabel.textContent = (windowSec >= 10 ? windowSec.toFixed(0) : windowSec.toFixed(1)) + "s";
-}
-
-function earliestViewTime(liveNow) {
-  const start = timelineStart === null ? liveNow : timelineStart;
-  return Math.max(start, liveNow - MAX_EVENT_AGE_MS);
-}
-
-function clampViewEnd(end, liveNow, spanMs) {
-  const minEnd = earliestViewTime(liveNow) + spanMs;
-  if (minEnd >= liveNow) return liveNow;
-  return Math.max(minEnd, Math.min(liveNow, end));
-}
-
-function viewEndAt(liveNow, spanMs) {
-  return pinnedViewEnd === null ? liveNow : clampViewEnd(pinnedViewEnd, liveNow, spanMs);
-}
-
-function setViewEnd(end, liveNow, spanMs) {
-  const clamped = clampViewEnd(end, liveNow, spanMs);
-  pinnedViewEnd = clamped >= liveNow - 0.001 ? null : clamped;
+function updateSpanLabel(spanSec) {
+  spanLabel.textContent = (spanSec >= 10 ? spanSec.toFixed(0) : spanSec.toFixed(1)) + "s";
 }
 
 function zoomedEnd(end, spanMs, ratio, newSpanMs) {
@@ -562,40 +544,111 @@ function zoomedEnd(end, spanMs, ratio, newSpanMs) {
   return anchorTime + (1 - ratio) * newSpanMs;
 }
 
-function setSpan(sec) {
-  const liveNow = currentClock();
-  windowSec = clampSpan(sec);
-  updateSpanLabel();
-  if (pinnedViewEnd !== null) pinnedViewEnd = clampViewEnd(pinnedViewEnd, liveNow, windowSec * 1000);
+class Timeline {
+  constructor() {
+    this.paused = false;
+    this.pausedAt = 0;
+    this.pausedTotal = 0;
+    this.origin = null;
+    this.spanSec = 10;
+    this.pinnedEnd = null;
+    this.lastEventT = 0;
+  }
+
+  now() {
+    return this.paused ? this.pausedAt - this.pausedTotal : performance.now() - this.pausedTotal;
+  }
+
+  togglePause() {
+    if (!this.paused) {
+      this.pausedAt = performance.now();
+      this.paused = true;
+    } else {
+      this.pausedTotal += performance.now() - this.pausedAt;
+      this.paused = false;
+    }
+    return this.paused;
+  }
+
+  ensureOrigin() {
+    if (this.origin === null) this.origin = this.now();
+  }
+
+  resetOrigin() {
+    this.origin = this.now();
+    this.lastEventT = this.origin;
+    this.pinnedEnd = null;
+  }
+
+  spanMs() {
+    return this.spanSec * 1000;
+  }
+
+  earliest(liveNow) {
+    const start = this.origin === null ? liveNow : this.origin;
+    return Math.max(start, liveNow - MAX_EVENT_AGE_MS);
+  }
+
+  clampEnd(end, liveNow, spanMs) {
+    const minEnd = this.earliest(liveNow) + spanMs;
+    if (minEnd >= liveNow) return liveNow;
+    return Math.max(minEnd, Math.min(liveNow, end));
+  }
+
+  viewEnd(liveNow, spanMs) {
+    return this.pinnedEnd === null ? liveNow : this.clampEnd(this.pinnedEnd, liveNow, spanMs);
+  }
+
+  setViewEnd(end, liveNow, spanMs) {
+    const clamped = this.clampEnd(end, liveNow, spanMs);
+    this.pinnedEnd = clamped >= liveNow - 0.001 ? null : clamped;
+  }
+
+  setSpan(sec) {
+    const liveNow = this.now();
+    this.spanSec = clampSpan(sec);
+    updateSpanLabel(this.spanSec);
+    if (this.pinnedEnd !== null) this.pinnedEnd = this.clampEnd(this.pinnedEnd, liveNow, this.spanMs());
+  }
+
+  zoomAt(clientX, factor) {
+    const rect = canvas.getBoundingClientRect();
+    const cssW = rect.width || canvas.clientWidth;
+    if (!cssW) return;
+    const geo = plotGeometry(cssW);
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left - geo.plotLeft) / geo.plotW));
+    const liveNow = this.now();
+    const spanMs = this.spanMs();
+    const end = this.viewEnd(liveNow, spanMs);
+    const newSec = clampSpan(this.spanSec * factor);
+    if (newSec === this.spanSec) return;
+    const newSpanMs = newSec * 1000;
+    const newEnd = zoomedEnd(end, spanMs, ratio, newSpanMs);
+    this.spanSec = newSec;
+    updateSpanLabel(this.spanSec);
+    this.setViewEnd(newEnd, liveNow, newSpanMs);
+  }
+
+  panByPixels(pixels) {
+    const cssW = canvas.clientWidth;
+    if (!cssW) return;
+    const geo = plotGeometry(cssW);
+    const liveNow = this.now();
+    const spanMs = this.spanMs();
+    const end = this.viewEnd(liveNow, spanMs);
+    this.setViewEnd(end + pixels * (spanMs / geo.plotW), liveNow, spanMs);
+  }
+
+  eventTimestamp(rawTime, rawNow) {
+    let t = normalizeTime(rawTime, rawNow) - this.pausedTotal;
+    if (this.origin !== null && t < this.origin) t = this.origin;
+    if (t < this.lastEventT) t = this.lastEventT;
+    this.lastEventT = t;
+    return t;
+  }
 }
 
-function zoomAt(clientX, factor) {
-  const rect = canvas.getBoundingClientRect();
-  const cssW = rect.width || canvas.clientWidth;
-  if (!cssW) return;
-  const geo = plotGeometry(cssW);
-  const ratio = Math.max(0, Math.min(1, (clientX - rect.left - geo.plotLeft) / geo.plotW));
-  const liveNow = currentClock();
-  const spanMs = windowSec * 1000;
-  const end = viewEndAt(liveNow, spanMs);
-  const newSec = clampSpan(windowSec * factor);
-  if (newSec === windowSec) return;
-  const newSpanMs = newSec * 1000;
-  const newEnd = zoomedEnd(end, spanMs, ratio, newSpanMs);
-  windowSec = newSec;
-  updateSpanLabel();
-  setViewEnd(newEnd, liveNow, newSpanMs);
-}
-
-function panByPixels(pixels) {
-  const cssW = canvas.clientWidth;
-  if (!cssW) return;
-  const geo = plotGeometry(cssW);
-  const liveNow = currentClock();
-  const spanMs = windowSec * 1000;
-  const end = viewEndAt(liveNow, spanMs);
-  setViewEnd(end + pixels * (spanMs / geo.plotW), liveNow, spanMs);
-}
+const timeline = new Timeline();
 
 function wheelPixels(value, mode) {
   if (mode === 1) return value * 25;
@@ -603,9 +656,109 @@ function wheelPixels(value, mode) {
   return value;
 }
 
+class DrumRoster {
+  constructor(drums, selectedId) {
+    this.drums = drums;
+    this.selectedId = selectedId;
+    this.learnId = null;
+    this.nextId = drums.reduce((max, drum) => Math.max(max, drum.id), 0) + 1;
+    this.lanesCache = null;
+  }
+
+  get(id) {
+    return this.drums.find((drum) => drum.id === id);
+  }
+
+  selectedIndex() {
+    return this.drums.findIndex((drum) => drum.id === this.selectedId);
+  }
+
+  invalidateLanes() {
+    this.lanesCache = null;
+  }
+
+  lanes() {
+    if (!this.lanesCache) {
+      const visible = this.drums.filter((drum) => drum.enabled);
+      const byNote = new Map();
+      for (let i = 0; i < visible.length; i++) {
+        const note = visible[i].note;
+        if (note !== null && !byNote.has(note)) byNote.set(note, i);
+      }
+      this.lanesCache = { visible, byNote };
+    }
+    return this.lanesCache;
+  }
+
+  select(id) {
+    if (this.selectedId === id) return false;
+    this.selectedId = id;
+    return true;
+  }
+
+  moveSelected(delta) {
+    const from = this.selectedIndex();
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= this.drums.length) return false;
+    const [moved] = this.drums.splice(from, 1);
+    this.drums.splice(to, 0, moved);
+    this.invalidateLanes();
+    return true;
+  }
+
+  add() {
+    const id = this.nextId++;
+    const drum = { id, name: "drum " + (this.drums.length + 1), note: null, enabled: true };
+    const selectedIndex = this.selectedIndex();
+    if (selectedIndex >= 0) this.drums.splice(selectedIndex + 1, 0, drum);
+    else this.drums.push(drum);
+    this.selectedId = id;
+    this.invalidateLanes();
+    return drum;
+  }
+
+  remove(id) {
+    const wasLearning = this.learnId === id;
+    this.drums = this.drums.filter((drum) => drum.id !== id);
+    if (wasLearning) this.learnId = null;
+    if (this.selectedId === id) this.selectedId = null;
+    this.invalidateLanes();
+    return wasLearning;
+  }
+
+  setEnabled(drum, enabled) {
+    drum.enabled = enabled;
+    this.invalidateLanes();
+  }
+
+  toggleLearn(id) {
+    this.learnId = this.learnId === id ? null : id;
+    return this.learnId !== null;
+  }
+
+  cancelLearn() {
+    if (this.learnId === null) return false;
+    this.learnId = null;
+    return true;
+  }
+
+  assignLearnNote(note) {
+    if (this.learnId === null) return null;
+    const target = this.get(this.learnId);
+    this.learnId = null;
+    if (!target) return null;
+    for (const other of this.drums) {
+      if (other !== target && other.note === note) other.note = null;
+    }
+    target.note = note;
+    this.invalidateLanes();
+    return target;
+  }
+}
+
 function updateLearnStatus() {
-  if (learnDrumId !== null) {
-    const drum = drums.find((d) => d.id === learnDrumId);
+  if (roster.learnId !== null) {
+    const drum = roster.get(roster.learnId);
     setStatus("Learning " + (drum && drum.name ? drum.name : "drum") + ": hit a pad…");
     return;
   }
@@ -614,30 +767,25 @@ function updateLearnStatus() {
 }
 
 function toggleLearn(id) {
-  learnDrumId = learnDrumId === id ? null : id;
+  const learning = roster.toggleLearn(id);
   renderDrumList();
-  if (learnDrumId !== null && !midiAccess) {
+  if (learning && !midiAccess) {
     startMidi().then(() => {
-      if (midiAccess && learnDrumId !== null) updateLearnStatus();
+      if (midiAccess && roster.learnId !== null) updateLearnStatus();
     });
     return;
   }
   updateLearnStatus();
 }
 
-function selectedDrumIndex() {
-  return drums.findIndex((drum) => drum.id === selectedDrumId);
-}
-
 function updateMoveButtons() {
-  const index = selectedDrumIndex();
+  const index = roster.selectedIndex();
   moveUpBtn.disabled = index <= 0;
-  moveDownBtn.disabled = index < 0 || index >= drums.length - 1;
+  moveDownBtn.disabled = index < 0 || index >= roster.drums.length - 1;
 }
 
 function selectDrum(id) {
-  if (selectedDrumId === id) return;
-  selectedDrumId = id;
+  if (!roster.select(id)) return;
   for (const row of drumListEl.children) {
     row.classList.toggle("selected", Number(row.dataset.id) === id);
   }
@@ -646,11 +794,7 @@ function selectDrum(id) {
 }
 
 function moveSelectedDrum(delta) {
-  const from = selectedDrumIndex();
-  const to = from + delta;
-  if (from < 0 || to < 0 || to >= drums.length) return;
-  const [moved] = drums.splice(from, 1);
-  drums.splice(to, 0, moved);
+  if (!roster.moveSelected(delta)) return;
   saveSettings();
   renderDrumList();
   const row = drumListEl.querySelector(".drum-row.selected");
@@ -659,9 +803,9 @@ function moveSelectedDrum(delta) {
 
 function renderDrumList() {
   drumListEl.textContent = "";
-  for (const drum of drums) {
+  for (const drum of roster.drums) {
     const row = document.createElement("div");
-    row.className = "drum-row" + (drum.id === selectedDrumId ? " selected" : "");
+    row.className = "drum-row" + (drum.id === roster.selectedId ? " selected" : "");
     row.dataset.id = String(drum.id);
     row.addEventListener("focusin", () => selectDrum(drum.id));
 
@@ -670,7 +814,7 @@ function renderDrumList() {
     enabled.checked = drum.enabled;
     enabled.setAttribute("aria-label", "Enable " + (drum.name || "drum"));
     enabled.addEventListener("change", () => {
-      drum.enabled = enabled.checked;
+      roster.setEnabled(drum, enabled.checked);
       saveSettings();
     });
 
@@ -691,8 +835,8 @@ function renderDrumList() {
 
     const learn = document.createElement("button");
     learn.type = "button";
-    learn.className = "learn-btn" + (learnDrumId === drum.id ? " active" : "");
-    learn.textContent = learnDrumId === drum.id ? "Press pad…" : "Learn";
+    learn.className = "learn-btn" + (roster.learnId === drum.id ? " active" : "");
+    learn.textContent = roster.learnId === drum.id ? "Press pad…" : "Learn";
     learn.addEventListener("click", () => toggleLearn(drum.id));
 
     const remove = document.createElement("button");
@@ -701,12 +845,7 @@ function renderDrumList() {
     remove.textContent = "×";
     remove.setAttribute("aria-label", "Delete " + (drum.name || "drum"));
     remove.addEventListener("click", () => {
-      drums = drums.filter((d) => d.id !== drum.id);
-      if (learnDrumId === drum.id) {
-        learnDrumId = null;
-        updateLearnStatus();
-      }
-      if (selectedDrumId === drum.id) selectedDrumId = null;
+      if (roster.remove(drum.id)) updateLearnStatus();
       saveSettings();
       renderDrumList();
     });
@@ -718,17 +857,7 @@ function renderDrumList() {
 }
 
 function addDrum() {
-  const id = nextDrumId++;
-  const newDrum = {
-    id,
-    name: "drum " + (drums.length + 1),
-    note: null,
-    enabled: true
-  };
-  const selectedIndex = selectedDrumIndex();
-  if (selectedIndex >= 0) drums.splice(selectedIndex + 1, 0, newDrum);
-  else drums.push(newDrum);
-  selectedDrumId = id;
+  roster.add();
   saveSettings();
   renderDrumList();
   const row = drumListEl.querySelector(".drum-row.selected");
@@ -763,28 +892,15 @@ function refreshInputs() {
 }
 
 function togglePause() {
-  if (!paused) {
-    pausedAt = performance.now();
-    paused = true;
-    pauseBtn.textContent = "Resume";
-  } else {
-    pausedTotal += performance.now() - pausedAt;
-    paused = false;
-    pauseBtn.textContent = "Pause";
-  }
+  pauseBtn.textContent = timeline.togglePause() ? "Resume" : "Pause";
 }
 
 function onMidiMessage(e) {
   const hit = parseHit(e && e.data);
   if (!hit) return;
-  if (learnDrumId !== null) {
-    const target = drums.find((d) => d.id === learnDrumId);
+  if (roster.learnId !== null) {
+    const target = roster.assignLearnNote(hit.note);
     if (target) {
-      for (const other of drums) {
-        if (other !== target && other.note === hit.note) other.note = null;
-      }
-      target.note = hit.note;
-      learnDrumId = null;
       saveSettings();
       renderDrumList();
       updateLearnStatus();
@@ -792,13 +908,9 @@ function onMidiMessage(e) {
     }
     return;
   }
-  if (paused) return;
-  const rawNow = performance.now();
-  let t = normalizeTime(e.timeStamp, rawNow) - pausedTotal;
-  if (timelineStart !== null && t < timelineStart) t = timelineStart;
-  if (t < lastEventT) t = lastEventT;
-  lastEventT = t;
-  pushEvent(t, hit.note, hit.vel);
+  if (timeline.paused) return;
+  const t = timeline.eventTimestamp(e.timeStamp, performance.now());
+  eventRing.push(t, hit.note, hit.vel);
   lastEl.textContent = "Note " + hit.note + "  Vel " + hit.vel;
 }
 
@@ -829,7 +941,7 @@ async function startMidi(auto) {
   try {
     midiAccess = await navigator.requestMIDIAccess({ sysex: false });
     midiAccess.onstatechange = refreshInputs;
-    if (timelineStart === null) timelineStart = currentClock();
+    timeline.ensureOrigin();
     startBtn.disabled = true;
     reconnectBtn.disabled = false;
     refreshInputs();
@@ -853,6 +965,105 @@ async function onReconnect() {
   requestWakeLock();
 }
 
+const frame = {};
+
+function drawBeatGrid(view) {
+  const { ctx, origin, t0, viewEnd, spanMs, plotLeft, plotW, axisH, cssH, beatLength } = view;
+  ctx.strokeStyle = "#30363d";
+  ctx.setLineDash(BEAT_DASH);
+  ctx.beginPath();
+  const firstBeat = Math.max(0, Math.ceil((t0 - origin) / beatLength));
+  for (let b = firstBeat; ; b++) {
+    const tick = origin + b * beatLength;
+    if (tick > viewEnd) break;
+    if (tick < t0) continue;
+    if (b % BEATS_PER_MEASURE === 0) continue;
+    const x = timeToX(tick, t0, spanMs, plotLeft, plotW);
+    ctx.moveTo(x, axisH);
+    ctx.lineTo(x, cssH);
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawMeasureGrid(view) {
+  const { ctx, origin, t0, viewEnd, spanMs, plotLeft, plotW, axisH, cssH, cssW, measureLength } = view;
+  ctx.strokeStyle = "#21262d";
+  ctx.font = "11px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  const mStep = measureStep(spanMs, measureLength);
+  const firstMeasure = Math.max(0, Math.ceil((t0 - origin) / measureLength / mStep) * mStep);
+  for (let m = firstMeasure; ; m += mStep) {
+    const tick = origin + m * measureLength;
+    if (tick > viewEnd) break;
+    if (tick < t0) continue;
+    const x = timeToX(tick, t0, spanMs, plotLeft, plotW);
+    ctx.beginPath();
+    ctx.moveTo(x, axisH);
+    ctx.lineTo(x, cssH);
+    ctx.stroke();
+    ctx.fillStyle = "#8b949e";
+    ctx.fillText("M" + (m + 1), Math.min(cssW - 18, Math.max(plotLeft + 18, x)), 11);
+  }
+}
+
+function drawLanes(view) {
+  const { ctx, visibleDrums, laneH, axisH, cssW, labelW, plotLeft, plotW } = view;
+  ctx.font = Math.max(7, Math.min(11, laneH * 0.72)) + "px system-ui, sans-serif";
+  ctx.textAlign = "right";
+  for (let i = 0; i < visibleDrums.length; i++) {
+    const drum = visibleDrums[i];
+    const top = axisH + i * laneH;
+    if (i % 2 === 0) {
+      ctx.fillStyle = "rgba(255,255,255,0.018)";
+      ctx.fillRect(plotLeft, top, plotW, laneH);
+    }
+    ctx.beginPath();
+    ctx.moveTo(0, top);
+    ctx.lineTo(cssW, top);
+    ctx.strokeStyle = "#21262d";
+    ctx.stroke();
+    ctx.fillStyle = "#c9d1d9";
+    const label = fitText(ctx, drum.name || "drum", labelW - 12);
+    ctx.fillText(label, plotLeft - 8, top + laneH / 2);
+  }
+}
+
+function drawMarkers(view) {
+  const { ctx, laneByNote, laneH, axisH, t0, viewEnd, spanMs, plotLeft, plotW } = view;
+  const { pad, maxHeight } = markerMetrics(laneH);
+  const start = eventRing.lowerBound(t0);
+  const end = eventRing.upperBound(viewEnd);
+  if (start >= end) return;
+  const { times, notes, vels, head, capacity } = eventRing;
+  let slot = head + start;
+  if (slot >= capacity) slot -= capacity;
+  for (let i = start; i < end; i++) {
+    const note = notes[slot];
+    const lane = laneByNote.get(note);
+    if (lane !== undefined) {
+      const laneTop = axisH + lane * laneH;
+      const base = laneTop + laneH - pad;
+      const vel = Math.max(1, Math.min(127, vels[slot]));
+      const height = Math.max(1, (vel / 127) * maxHeight);
+      const x = timeToX(times[slot], t0, spanMs, plotLeft, plotW);
+      ctx.fillStyle = colorFor(note);
+      ctx.fillRect(x - EVENT_BAR_WIDTH / 2, base - height, EVENT_BAR_WIDTH, height);
+    }
+    slot++;
+    if (slot === capacity) slot = 0;
+  }
+}
+
+function drawEdge(view) {
+  const { ctx, plotRight, axisH, cssH } = view;
+  ctx.beginPath();
+  ctx.moveTo(plotRight, axisH);
+  ctx.lineTo(plotRight, cssH);
+  ctx.strokeStyle = timeline.pinnedEnd === null ? "rgba(88,166,255,0.35)" : "rgba(210,153,34,0.5)";
+  ctx.stroke();
+}
+
 function draw() {
   const dpr = Math.min(window.devicePixelRatio || 1, 3);
   const cssW = canvas.clientWidth;
@@ -866,116 +1077,54 @@ function draw() {
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const liveNow = currentClock();
-    const spanMs = windowSec * 1000;
-    if (!paused) evictEventsBefore(liveNow - MAX_EVENT_AGE_MS);
+    const liveNow = timeline.now();
+    const spanMs = timeline.spanMs();
+    if (!timeline.paused) eventRing.evictExpired(liveNow);
 
     ctx.fillStyle = "#0d1117";
     ctx.fillRect(0, 0, cssW, cssH);
+    ctx.lineWidth = 1;
+    ctx.textBaseline = "middle";
 
-    const visibleDrums = drums.filter((drum) => drum.enabled);
+    const lanes = roster.lanes();
+    const visibleDrums = lanes.visible;
     if (!visibleDrums.length) {
       ctx.fillStyle = "#8b949e";
       ctx.font = "14px system-ui, sans-serif";
       ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
       let message = "Tap Start MIDI, then play a pad";
-      if (midiAccess && !drums.length) message = "Add drums in Settings";
+      if (midiAccess && !roster.drums.length) message = "Add drums in Settings";
       else if (midiAccess) message = "Enable a drum in Settings";
       ctx.fillText(message, cssW / 2, cssH / 2);
       requestAnimationFrame(draw);
       return;
     }
 
-    const { labelW, plotLeft, plotRight, plotW } = plotGeometry(cssW);
-    const axisH = 22;
-    const laneH = Math.max(1, cssH - axisH) / visibleDrums.length;
-    const viewEnd = viewEndAt(liveNow, spanMs);
-    const t0 = viewEnd - spanMs;
-    const laneByNote = new Map();
-    for (let i = 0; i < visibleDrums.length; i++) {
-      const note = visibleDrums[i].note;
-      if (note !== null && !laneByNote.has(note)) laneByNote.set(note, i);
-    }
+    const geo = plotGeometry(cssW);
+    const viewEnd = timeline.viewEnd(liveNow, spanMs);
+    frame.ctx = ctx;
+    frame.cssW = cssW;
+    frame.cssH = cssH;
+    frame.axisH = 22;
+    frame.laneH = Math.max(1, cssH - 22) / visibleDrums.length;
+    frame.labelW = geo.labelW;
+    frame.plotLeft = geo.plotLeft;
+    frame.plotRight = geo.plotRight;
+    frame.plotW = geo.plotW;
+    frame.visibleDrums = visibleDrums;
+    frame.laneByNote = lanes.byNote;
+    frame.t0 = viewEnd - spanMs;
+    frame.viewEnd = viewEnd;
+    frame.spanMs = spanMs;
+    frame.origin = timeline.origin === null ? liveNow : timeline.origin;
+    frame.beatLength = beatLengthMs(bpm);
+    frame.measureLength = measureLengthMs(bpm);
 
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = "#21262d";
-    ctx.font = "11px system-ui, sans-serif";
-    ctx.textBaseline = "middle";
-    ctx.textAlign = "center";
-    const measureLength = measureLengthMs(bpm);
-    const beatLength = beatLengthMs(bpm);
-    const origin = timelineStart === null ? liveNow : timelineStart;
-    ctx.strokeStyle = "#30363d";
-    ctx.setLineDash([2, 4]);
-    ctx.beginPath();
-    const firstBeat = Math.max(0, Math.ceil((t0 - origin) / beatLength));
-    for (let b = firstBeat; ; b++) {
-      const tick = origin + b * beatLength;
-      if (tick > viewEnd) break;
-      if (tick < t0) continue;
-      if (b % BEATS_PER_MEASURE === 0) continue;
-      const x = timeToX(tick, t0, spanMs, plotLeft, plotW);
-      ctx.moveTo(x, axisH);
-      ctx.lineTo(x, cssH);
-    }
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.strokeStyle = "#21262d";
-    const mStep = measureStep(spanMs, measureLength);
-    const firstMeasure = Math.max(0, Math.ceil((t0 - origin) / measureLength / mStep) * mStep);
-    for (let m = firstMeasure; ; m += mStep) {
-      const tick = origin + m * measureLength;
-      if (tick > viewEnd) break;
-      if (tick < t0) continue;
-      const x = timeToX(tick, t0, spanMs, plotLeft, plotW);
-      ctx.beginPath();
-      ctx.moveTo(x, axisH);
-      ctx.lineTo(x, cssH);
-      ctx.stroke();
-      ctx.fillStyle = "#8b949e";
-      ctx.fillText("M" + (m + 1), Math.min(cssW - 18, Math.max(plotLeft + 18, x)), 11);
-    }
-
-    ctx.font = Math.max(7, Math.min(11, laneH * 0.72)) + "px system-ui, sans-serif";
-    ctx.textAlign = "right";
-    for (let i = 0; i < visibleDrums.length; i++) {
-      const drum = visibleDrums[i];
-      const top = axisH + i * laneH;
-      if (i % 2 === 0) {
-        ctx.fillStyle = "rgba(255,255,255,0.018)";
-        ctx.fillRect(plotLeft, top, plotW, laneH);
-      }
-      ctx.beginPath();
-      ctx.moveTo(0, top);
-      ctx.lineTo(cssW, top);
-      ctx.strokeStyle = "#21262d";
-      ctx.stroke();
-      ctx.fillStyle = "#c9d1d9";
-      const label = fitText(ctx, drum.name || "drum", labelW - 12);
-      ctx.fillText(label, plotLeft - 8, top + laneH / 2);
-    }
-
-    const { pad: markerPad, maxHeight } = markerMetrics(laneH);
-    const endIndex = upperBoundEvent(viewEnd);
-    for (let i = lowerBoundEvent(t0); i < endIndex; i++) {
-      const idx = ringIndex(i);
-      const lane = laneByNote.get(eventNotes[idx]);
-      if (lane === undefined) continue;
-      const laneTop = axisH + lane * laneH;
-      const base = laneTop + laneH - markerPad;
-      const vel = Math.max(1, Math.min(127, eventVels[idx]));
-      const height = Math.max(1, (vel / 127) * maxHeight);
-      const x = timeToX(eventTimes[idx], t0, spanMs, plotLeft, plotW);
-      ctx.fillStyle = colorFor(eventNotes[idx]);
-      ctx.fillRect(x - EVENT_BAR_WIDTH / 2, base - height, EVENT_BAR_WIDTH, height);
-    }
-
-    ctx.beginPath();
-    ctx.moveTo(plotRight, axisH);
-    ctx.lineTo(plotRight, cssH);
-    ctx.strokeStyle = pinnedViewEnd === null ? "rgba(88,166,255,0.35)" : "rgba(210,153,34,0.5)";
-    ctx.stroke();
+    drawBeatGrid(frame);
+    drawMeasureGrid(frame);
+    drawLanes(frame);
+    drawMarkers(frame);
+    drawEdge(frame);
   }
   requestAnimationFrame(draw);
 }
@@ -998,18 +1147,29 @@ function selftest() {
   const parsedDrums = normalizeDrums([{ id: 5, name: "kick", note: 36, enabled: false }, { name: "snare", note: 999 }]);
   check("drums-normalize", parsedDrums.length === 2 && parsedDrums[0].id === 5 && parsedDrums[0].enabled === false && parsedDrums[1].note === null && parsedDrums[1].enabled === true && parsedDrums[1].id !== 5);
   check("drums-empty", normalizeDrums([]).length === 0);
-  clearEvents();
-  pushEvent(1000, 36, 100);
-  pushEvent(2000, 38, 90);
-  pushEvent(3000, 36, 80);
-  check("ring-bounds", lowerBoundEvent(0) === 0 && lowerBoundEvent(2000) === 1 && lowerBoundEvent(4000) === 3);
-  check("ring-query", queryEvents(1000, 3000).length === 3 && queryEvents(1500, 3000, 36).length === 1);
-  evictEventsBefore(2000);
-  check("ring-evict", eventCount === 2 && eventTimeAt(0) === 2000 && eventTimeAt(1) === 3000);
-  clearEvents();
-  for (let i = 0; i <= MAX_EVENT_COUNT + 2; i++) pushEvent(i, 36, 50);
-  check("ring-wrap", eventCount === MAX_EVENT_COUNT && eventTimeAt(0) === 3 && eventTimeAt(eventCount - 1) === MAX_EVENT_COUNT + 2 && lowerBoundEvent(3) === 0);
-  clearEvents();
+  const testRing = new EventRing(8, MAX_EVENT_AGE_MS);
+  testRing.push(1000, 36, 100);
+  testRing.push(2000, 38, 90);
+  testRing.push(3000, 36, 80);
+  check("ring-bounds", testRing.lowerBound(0) === 0 && testRing.lowerBound(2000) === 1 && testRing.lowerBound(4000) === 3);
+  check("ring-query", testRing.query(1000, 3000).length === 3 && testRing.query(1500, 3000, 36).length === 1);
+  testRing.evictBefore(2000);
+  check("ring-evict", testRing.count === 2 && testRing.timeAt(0) === 2000 && testRing.timeAt(1) === 3000);
+  testRing.clear();
+  for (let i = 0; i <= 10; i++) testRing.push(i, 36, 50);
+  check("ring-wrap", testRing.count === 8 && testRing.timeAt(0) === 3 && testRing.timeAt(testRing.count - 1) === 10 && testRing.lowerBound(3) === 0);
+  const testRoster = new DrumRoster(defaultDrums(), 1);
+  testRoster.add();
+  check("roster-add", testRoster.drums.map((d) => d.id).join(",") === "1,4,2,3" && testRoster.selectedId === 4);
+  testRoster.toggleLearn(4);
+  const learned = testRoster.assignLearnNote(42);
+  check("roster-learn", learned && learned.note === 42 && testRoster.get(2).note === null && testRoster.lanes().byNote.get(42) === 1);
+  testRoster.remove(4);
+  check("roster-remove", testRoster.drums.length === 3 && testRoster.selectedId === null);
+  const testTimeline = new Timeline();
+  testTimeline.origin = 1000;
+  testTimeline.lastEventT = 1000;
+  check("timeline-event", testTimeline.eventTimestamp(1500, 2000) === 1500 && testTimeline.eventTimestamp(1200, 2000) === 1500);
   check("beat-length", beatLengthMs(80) === 750 && measureLengthMs(80) === 4 * beatLengthMs(80));
   check("measure-length", measureLengthMs(80) === 3000 && measureLengthMs(120) === 2000);
   check("measure-step", measureStep(10000, measureLengthMs(80)) === 1 && measureStep(120000, measureLengthMs(80)) === 8);
@@ -1030,11 +1190,9 @@ startBtn.addEventListener("click", () => startMidi());
 reconnectBtn.addEventListener("click", onReconnect);
 pauseBtn.addEventListener("click", togglePause);
 clearBtn.addEventListener("click", () => {
-  clearEvents();
+  eventRing.clear();
   lastEl.textContent = "";
-  timelineStart = currentClock();
-  lastEventT = timelineStart;
-  pinnedViewEnd = null;
+  timeline.resetOrigin();
 });
 settingsBtn.addEventListener("click", () => {
   renderDrumList();
@@ -1042,10 +1200,7 @@ settingsBtn.addEventListener("click", () => {
 });
 closeSettingsBtn.addEventListener("click", () => settingsDialog.close());
 settingsDialog.addEventListener("close", () => {
-  if (learnDrumId !== null) {
-    learnDrumId = null;
-    updateLearnStatus();
-  }
+  if (roster.cancelLearn()) updateLearnStatus();
 });
 settingsDialog.addEventListener("click", (e) => {
   if (e.target === settingsDialog) settingsDialog.close();
@@ -1057,8 +1212,8 @@ bpmInput.addEventListener("change", () => {
   const value = parseFloat(bpmInput.value);
   if (!setBpm(value, true)) bpmInput.value = String(bpm);
 });
-zoomInBtn.addEventListener("click", () => setSpan(windowSec / 1.25));
-zoomOutBtn.addEventListener("click", () => setSpan(windowSec * 1.25));
+zoomInBtn.addEventListener("click", () => timeline.setSpan(timeline.spanSec / 1.25));
+zoomOutBtn.addEventListener("click", () => timeline.setSpan(timeline.spanSec * 1.25));
 canvas.addEventListener("wheel", (e) => {
   const dx = wheelPixels(e.deltaX, e.deltaMode);
   const dy = wheelPixels(e.deltaY, e.deltaMode);
@@ -1066,39 +1221,39 @@ canvas.addEventListener("wheel", (e) => {
   const zoomRate = touchpadZoom ? 0.006 : 0.002;
   if (e.ctrlKey) {
     e.preventDefault();
-    if (dy) zoomAt(e.clientX, Math.exp(dy * zoomRate));
+    if (dy) timeline.zoomAt(e.clientX, Math.exp(dy * zoomRate));
     return;
   }
   if (dx && Math.abs(dx) > Math.abs(dy)) {
     e.preventDefault();
-    panByPixels(dx);
+    timeline.panByPixels(dx);
     return;
   }
   if (e.shiftKey && (dy || dx)) {
     e.preventDefault();
-    panByPixels(dy || dx);
+    timeline.panByPixels(dy || dx);
     return;
   }
   if (dy) {
     e.preventDefault();
-    zoomAt(e.clientX, Math.exp(dy * zoomRate));
+    timeline.zoomAt(e.clientX, Math.exp(dy * zoomRate));
   }
 }, { passive: false });
-let drag = null;
+let canvasDrag = null;
 canvas.addEventListener("pointerdown", (e) => {
   if (e.pointerType === "mouse" && e.button !== 0) return;
-  drag = { id: e.pointerId, x: e.clientX };
+  canvasDrag = { id: e.pointerId, x: e.clientX };
   canvas.setPointerCapture(e.pointerId);
 });
 canvas.addEventListener("pointermove", (e) => {
-  if (!drag || drag.id !== e.pointerId) return;
-  const dx = e.clientX - drag.x;
+  if (!canvasDrag || canvasDrag.id !== e.pointerId) return;
+  const dx = e.clientX - canvasDrag.x;
   if (!dx) return;
-  drag.x = e.clientX;
-  panByPixels(-dx);
+  canvasDrag.x = e.clientX;
+  timeline.panByPixels(-dx);
 });
 function endDrag(e) {
-  if (drag && drag.id === e.pointerId) drag = null;
+  if (canvasDrag && canvasDrag.id === e.pointerId) canvasDrag = null;
 }
 canvas.addEventListener("pointerup", endDrag);
 canvas.addEventListener("pointercancel", endDrag);
@@ -1106,12 +1261,10 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && midiAccess && !wakeLock) requestWakeLock();
 });
 
-const initialSettings = loadSettings();
+const initialSettings = SettingsStore.load();
 setBpm(initialSettings.bpm, false);
-drums = initialSettings.drums;
-selectedDrumId = initialSettings.selectedDrumId;
-nextDrumId = drums.reduce((max, drum) => Math.max(max, drum.id), 0) + 1;
-setSpan(windowSec);
+roster = new DrumRoster(initialSettings.drums, initialSettings.selectedDrumId);
+updateSpanLabel(timeline.spanSec);
 if (new URLSearchParams(location.search).has("selftest")) selftest();
 midiPermissionGranted().then((granted) => {
   if (granted) startMidi(true);
