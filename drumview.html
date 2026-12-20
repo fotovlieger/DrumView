@@ -221,9 +221,12 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
     <button id="moveUpBtn" type="button" class="move-btn" aria-label="Move selected drum up" disabled>↑</button>
     <button id="moveDownBtn" type="button" class="move-btn" aria-label="Move selected drum down" disabled>↓</button>
     <button id="addDrumBtn" type="button">+ Add drum</button>
+    <button id="exportDrumsBtn" type="button">Export</button>
+    <button id="importDrumsBtn" type="button">Import</button>
     <button id="closeSettingsBtn" type="button">Done</button>
   </div>
   <div id="drumList" class="drum-list"></div>
+  <input id="importDrumsInput" type="file" accept=".js,.json,application/json,text/javascript" hidden>
 </dialog>
 <script>
 const MIN_SPAN = 0.5;
@@ -239,6 +242,9 @@ const MAX_BPM = 400;
 const DEFAULT_BPM = 80;
 const SETTINGS_KEY = "drumview.settings";
 const WINDOW_SETTINGS_PREFIX = "drumview.settings:";
+const DRUM_FILE_TYPES = [
+  { description: "Drum mapping", accept: { "application/json": [".json"], "text/javascript": [".js"] } }
+];
 
 const startBtn = document.getElementById("startBtn");
 const reconnectBtn = document.getElementById("reconnectBtn");
@@ -250,6 +256,9 @@ const drumListEl = document.getElementById("drumList");
 const moveUpBtn = document.getElementById("moveUpBtn");
 const moveDownBtn = document.getElementById("moveDownBtn");
 const addDrumBtn = document.getElementById("addDrumBtn");
+const exportDrumsBtn = document.getElementById("exportDrumsBtn");
+const importDrumsBtn = document.getElementById("importDrumsBtn");
+const importDrumsInput = document.getElementById("importDrumsInput");
 const closeSettingsBtn = document.getElementById("closeSettingsBtn");
 const bpmInput = document.getElementById("bpmInput");
 const zoomInBtn = document.getElementById("zoomInBtn");
@@ -306,6 +315,17 @@ function normalizeDrums(list) {
     });
   }
   return result;
+}
+
+function parseDrumsFile(raw) {
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch (_) {
+    return null;
+  }
+  if (!Array.isArray(data)) return null;
+  return normalizeDrums(data);
 }
 
 function timeToX(t, t0, spanMs, left, width) {
@@ -871,6 +891,69 @@ function addDrum() {
   }
 }
 
+async function exportDrums() {
+  const fileName = "DrumMap.js";
+  const text = JSON.stringify(roster.drums, null, 2);
+  if (window.showSaveFilePicker) {
+    try {
+      const handle = await window.showSaveFilePicker({ suggestedName: fileName, types: DRUM_FILE_TYPES });
+      const writable = await handle.createWritable();
+      await writable.write(text);
+      await writable.close();
+      lastEl.textContent = "Exported " + (handle.name || fileName);
+      return;
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+    }
+  }
+  const blob = new Blob([text], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  lastEl.textContent = "Exported " + fileName;
+}
+
+async function importDrums() {
+  if (window.showOpenFilePicker) {
+    let handle;
+    try {
+      [handle] = await window.showOpenFilePicker({ multiple: false, types: DRUM_FILE_TYPES });
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      importDrumsInput.click();
+      return;
+    }
+    try {
+      const file = await handle.getFile();
+      importDrumsText(await file.text(), file.name);
+    } catch (err) {
+      setStatus("Could not read drum mapping" + (err && err.message ? ": " + err.message : "."), true);
+    }
+    return;
+  }
+  importDrumsInput.click();
+}
+
+function importDrumsText(raw, fileName) {
+  const imported = parseDrumsFile(raw);
+  if (imported === null) {
+    setStatus("Invalid drum mapping file" + (fileName ? " " + fileName : "") + ": expected a JSON array.", true);
+    return false;
+  }
+  const previousSelectedId = roster.selectedId;
+  roster = new DrumRoster(imported, imported.some((drum) => drum.id === previousSelectedId) ? previousSelectedId : null);
+  saveSettings();
+  renderDrumList();
+  updateLearnStatus();
+  lastEl.textContent = "Loaded " + imported.length + " drum(s)" + (fileName ? " from " + fileName : "");
+  return true;
+}
+
 function refreshInputs() {
   if (!midiAccess) return;
   let count = 0;
@@ -1147,6 +1230,10 @@ function selftest() {
   const parsedDrums = normalizeDrums([{ id: 5, name: "kick", note: 36, enabled: false }, { name: "snare", note: 999 }]);
   check("drums-normalize", parsedDrums.length === 2 && parsedDrums[0].id === 5 && parsedDrums[0].enabled === false && parsedDrums[1].note === null && parsedDrums[1].enabled === true && parsedDrums[1].id !== 5);
   check("drums-empty", normalizeDrums([]).length === 0);
+  const fileDrums = parseDrumsFile(JSON.stringify([{ id: 7, name: "kick", note: 36, enabled: false }]));
+  check("drums-file", fileDrums && fileDrums.length === 1 && fileDrums[0].id === 7 && fileDrums[0].enabled === false);
+  check("drums-file-empty", parseDrumsFile("[]").length === 0);
+  check("drums-file-invalid", parseDrumsFile("{}") === null && parseDrumsFile("bad") === null);
   const testRing = new EventRing(8, MAX_EVENT_AGE_MS);
   testRing.push(1000, 36, 100);
   testRing.push(2000, 38, 90);
@@ -1206,6 +1293,18 @@ settingsDialog.addEventListener("click", (e) => {
   if (e.target === settingsDialog) settingsDialog.close();
 });
 addDrumBtn.addEventListener("click", addDrum);
+exportDrumsBtn.addEventListener("click", exportDrums);
+importDrumsBtn.addEventListener("click", importDrums);
+importDrumsInput.addEventListener("change", async () => {
+  const file = importDrumsInput.files && importDrumsInput.files[0];
+  importDrumsInput.value = "";
+  if (!file) return;
+  try {
+    importDrumsText(await file.text(), file.name);
+  } catch (err) {
+    setStatus("Could not read drum mapping" + (err && err.message ? ": " + err.message : "."), true);
+  }
+});
 moveUpBtn.addEventListener("click", () => moveSelectedDrum(-1));
 moveDownBtn.addEventListener("click", () => moveSelectedDrum(1));
 bpmInput.addEventListener("change", () => {
