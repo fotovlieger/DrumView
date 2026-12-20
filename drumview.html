@@ -1,0 +1,665 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0d1117">
+<title>DrumView</title>
+<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+html, body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: #0d1117;
+  color: #e6edf3;
+  font: 14px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+body {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  touch-action: none;
+  overscroll-behavior: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: #161b22;
+  border-bottom: 1px solid #30363d;
+}
+.brand {
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  margin-right: 4px;
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+button {
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  background: #21262d;
+  color: #e6edf3;
+  font: inherit;
+  touch-action: manipulation;
+}
+button:active { background: #30363d; }
+button:disabled { opacity: 0.45; }
+#spanLabel {
+  min-width: 44px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  color: #c9d1d9;
+}
+.bpm {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: #c9d1d9;
+  font-size: 13px;
+}
+.bpm input {
+  width: 68px;
+  min-height: 40px;
+  padding: 6px 8px;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  background: #0d1117;
+  color: #e6edf3;
+  font: inherit;
+  text-align: right;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  min-height: 28px;
+  padding: 5px 12px;
+  border-bottom: 1px solid #21262d;
+  font-size: 12px;
+  color: #8b949e;
+}
+#status { color: #e6edf3; }
+#status.err { color: #f85149; }
+#last {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+main {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">DrumView</div>
+  <div class="controls">
+    <button id="startBtn" type="button">Start MIDI</button>
+    <button id="reconnectBtn" type="button" disabled>Reconnect</button>
+    <button id="pauseBtn" type="button">Pause</button>
+    <button id="clearBtn" type="button">Clear</button>
+    <label class="bpm">BPM <input id="bpmInput" type="number" inputmode="numeric" min="20" max="400" step="1" value="80" aria-label="Tempo in BPM"></label>
+    <button id="zoomInBtn" type="button" aria-label="Zoom in time">+</button>
+    <span id="spanLabel">10s</span>
+    <button id="zoomOutBtn" type="button" aria-label="Zoom out time">−</button>
+  </div>
+</header>
+<div class="bar">
+  <span id="status">MIDI not started.</span>
+  <span id="last"></span>
+</div>
+<main>
+  <canvas id="graph" aria-label="Drum MIDI event graph"></canvas>
+</main>
+<script>
+const GM_DRUMS = {
+  35: "Acoustic Bass Drum", 36: "Bass Drum 1", 37: "Side Stick",
+  38: "Acoustic Snare", 39: "Hand Clap", 40: "Electric Snare",
+  41: "Low Floor Tom", 42: "Closed Hi-Hat", 43: "High Floor Tom",
+  44: "Pedal Hi-Hat", 45: "Low Tom", 46: "Open Hi-Hat",
+  47: "Low-Mid Tom", 48: "Hi-Mid Tom", 49: "Crash Bow",
+  50: "High Tom", 51: "Ride Bow", 52: "Chinese Cymbal",
+  53: "Ride Bell", 54: "Tambourine", 55: "Splash Cymbal",
+  56: "Cowbell", 57: "Crash Edge", 58: "Vibraslap",
+  59: "Ride Edge", 60: "Hi Bongo", 61: "Low Bongo",
+  62: "Mute Hi Conga", 63: "Open Hi Conga", 64: "Low Conga",
+  65: "High Timbale", 66: "Low Timbale", 67: "High Agogo",
+  68: "Low Agogo", 69: "Cabasa", 70: "Maracas", 71: "Short Whistle",
+  72: "Long Whistle", 73: "Short Guiro", 74: "Long Guiro",
+  75: "Claves", 76: "Hi Wood Block", 77: "Low Wood Block",
+  78: "Mute Cuica", 79: "Open Cuica", 80: "Mute Triangle",
+  81: "Open Triangle"
+};
+
+const DRUM_ORDER = [
+  36, 35,
+  38, 40, 37, 39,
+  42, 44, 46,
+  50, 48, 47, 45, 43, 41,
+  49, 57, 51, 53, 59, 55, 52,
+  56, 54, 69, 70, 75, 76, 77, 67, 68,
+  71, 72, 73, 74, 58, 80, 81,
+  60, 61, 62, 63, 64, 65, 66,
+  78, 79
+];
+const DRUM_ORDER_INDEX = Object.fromEntries(DRUM_ORDER.map((note, i) => [note, i]));
+
+const MIN_SPAN = 0.5;
+const MAX_SPAN = 120;
+const MAX_EVENT_AGE_MS = 10 * 60 * 1000;
+const MAX_EVENT_COUNT = 1 << 18;
+const BEATS_PER_MEASURE = 4;
+const MIN_BPM = 20;
+const MAX_BPM = 400;
+const DEFAULT_BPM = 80;
+const SETTINGS_KEY = "drumview.settings";
+
+const startBtn = document.getElementById("startBtn");
+const reconnectBtn = document.getElementById("reconnectBtn");
+const pauseBtn = document.getElementById("pauseBtn");
+const clearBtn = document.getElementById("clearBtn");
+const bpmInput = document.getElementById("bpmInput");
+const zoomInBtn = document.getElementById("zoomInBtn");
+const zoomOutBtn = document.getElementById("zoomOutBtn");
+const spanLabel = document.getElementById("spanLabel");
+const statusEl = document.getElementById("status");
+const lastEl = document.getElementById("last");
+const canvas = document.getElementById("graph");
+const ctx = canvas.getContext("2d");
+
+const eventTimes = new Float64Array(MAX_EVENT_COUNT);
+const eventNotes = new Uint8Array(MAX_EVENT_COUNT);
+const eventVels = new Uint8Array(MAX_EVENT_COUNT);
+let eventHead = 0;
+let eventCount = 0;
+const lanes = [];
+const laneIndex = new Map();
+const colorCache = new Map();
+
+let midiAccess = null;
+let wakeLock = null;
+let windowSec = 10;
+let lastEventT = 0;
+let paused = false;
+let pausedAt = 0;
+let pausedTotal = 0;
+let bpm = DEFAULT_BPM;
+let timelineStart = null;
+
+function parseHit(data) {
+  if (!data || data.length < 3) return null;
+  const type = data[0] & 0xf0;
+  const note = data[1];
+  const vel = data[2];
+  if (type === 0x90 && vel > 0) return { note, vel };
+  return null;
+}
+
+function normalizeTime(raw, now) {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || Math.abs(raw - now) > 60000) return now;
+  return raw > now ? now : raw;
+}
+
+function orderKey(note) {
+  return Object.prototype.hasOwnProperty.call(DRUM_ORDER_INDEX, note) ? DRUM_ORDER_INDEX[note] : 1000 + note;
+}
+
+function ensureLane(laneList, indexMap, note) {
+  if (indexMap.has(note)) return indexMap.get(note);
+  const key = orderKey(note);
+  let i = 0;
+  while (i < laneList.length && orderKey(laneList[i]) < key) i++;
+  laneList.splice(i, 0, note);
+  for (let j = i; j < laneList.length; j++) indexMap.set(laneList[j], j);
+  return i;
+}
+
+function timeToX(t, t0, spanMs, left, width) {
+  return left + ((t - t0) / spanMs) * width;
+}
+
+function ringIndex(i) {
+  const idx = eventHead + i;
+  return idx >= MAX_EVENT_COUNT ? idx - MAX_EVENT_COUNT : idx;
+}
+
+function pushEvent(t, note, vel) {
+  if (eventCount === MAX_EVENT_COUNT) {
+    eventTimes[eventHead] = t;
+    eventNotes[eventHead] = note;
+    eventVels[eventHead] = vel;
+    eventHead = eventHead + 1 === MAX_EVENT_COUNT ? 0 : eventHead + 1;
+    return;
+  }
+  const idx = ringIndex(eventCount);
+  eventTimes[idx] = t;
+  eventNotes[idx] = note;
+  eventVels[idx] = vel;
+  eventCount++;
+}
+
+function clearEvents() {
+  eventHead = 0;
+  eventCount = 0;
+}
+
+function eventTimeAt(i) {
+  return eventTimes[ringIndex(i)];
+}
+
+function lowerBoundEvent(t) {
+  let lo = 0;
+  let hi = eventCount;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (eventTimeAt(mid) < t) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function upperBoundEvent(t) {
+  let lo = 0;
+  let hi = eventCount;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (eventTimeAt(mid) <= t) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function evictEventsBefore(t) {
+  const drop = lowerBoundEvent(t);
+  if (!drop) return;
+  eventHead = (eventHead + drop) % MAX_EVENT_COUNT;
+  eventCount -= drop;
+}
+
+function queryEvents(fromT, toT, note) {
+  const result = [];
+  const end = upperBoundEvent(toT);
+  for (let i = lowerBoundEvent(fromT); i < end; i++) {
+    const idx = ringIndex(i);
+    if (note === undefined || eventNotes[idx] === note) {
+      result.push({ t: eventTimes[idx], note: eventNotes[idx], vel: eventVels[idx] });
+    }
+  }
+  return result;
+}
+
+function clampBpm(value) {
+  return Math.max(MIN_BPM, Math.min(MAX_BPM, value));
+}
+
+function measureLengthMs(tempo) {
+  return (60000 / tempo) * BEATS_PER_MEASURE;
+}
+
+function measureStep(spanMs, measureLength) {
+  const visible = spanMs / measureLength;
+  const steps = [1, 2, 4, 8, 16, 32, 64, 128];
+  for (const step of steps) if (visible / step <= 8) return step;
+  return 128;
+}
+
+function loadSettings() {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (raw) {
+      const data = JSON.parse(raw);
+      if (data && Number.isFinite(data.bpm)) return { bpm: clampBpm(data.bpm) };
+    }
+  } catch (_) {}
+  return { bpm: DEFAULT_BPM };
+}
+
+function saveSettings() {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ bpm }));
+  } catch (_) {}
+}
+
+function setBpm(value, persist) {
+  if (!Number.isFinite(value)) return false;
+  bpm = clampBpm(value);
+  bpmInput.value = String(bpm);
+  if (persist) saveSettings();
+  return true;
+}
+
+function currentClock() {
+  return paused ? pausedAt - pausedTotal : performance.now() - pausedTotal;
+}
+
+function fitText(context, text, maxWidth) {
+  if (context.measureText(text).width <= maxWidth) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (context.measureText(text.slice(0, mid) + "…").width <= maxWidth) lo = mid;
+    else hi = mid - 1;
+  }
+  return text.slice(0, lo) + "…";
+}
+
+function colorFor(note) {
+  let color = colorCache.get(note);
+  if (!color) {
+    color = "hsl(" + ((note * 47) % 360) + " 75% 62%)";
+    colorCache.set(note, color);
+  }
+  return color;
+}
+
+function setStatus(text, isError) {
+  statusEl.textContent = text;
+  statusEl.classList.toggle("err", !!isError);
+}
+
+function setSpan(sec) {
+  windowSec = Math.max(MIN_SPAN, Math.min(MAX_SPAN, sec));
+  spanLabel.textContent = (windowSec >= 10 ? windowSec.toFixed(0) : windowSec.toFixed(1)) + "s";
+}
+
+function refreshInputs() {
+  if (!midiAccess) return;
+  let count = 0;
+  const names = [];
+  for (const input of midiAccess.inputs.values()) {
+    if (input.state === "disconnected") {
+      input.onmidimessage = null;
+      continue;
+    }
+    input.onmidimessage = onMidiMessage;
+    count++;
+    names.push(input.name || "MIDI input");
+  }
+  if (count === 0) {
+    setStatus("MIDI access granted, but no inputs found. Connect the drum module and tap Reconnect.", true);
+  } else {
+    setStatus("Listening: " + names.join(", "));
+  }
+}
+
+function togglePause() {
+  if (!paused) {
+    pausedAt = performance.now();
+    paused = true;
+    pauseBtn.textContent = "Resume";
+  } else {
+    pausedTotal += performance.now() - pausedAt;
+    paused = false;
+    pauseBtn.textContent = "Pause";
+  }
+}
+
+function onMidiMessage(e) {
+  if (paused) return;
+  const hit = parseHit(e && e.data);
+  if (!hit) return;
+  const rawNow = performance.now();
+  let t = normalizeTime(e.timeStamp, rawNow) - pausedTotal;
+  if (timelineStart !== null && t < timelineStart) t = timelineStart;
+  if (t < lastEventT) t = lastEventT;
+  lastEventT = t;
+  ensureLane(lanes, laneIndex, hit.note);
+  pushEvent(t, hit.note, hit.vel);
+  lastEl.textContent = "Note " + hit.note + "  Vel " + hit.vel;
+}
+
+async function requestWakeLock() {
+  if (!("wakeLock" in navigator) || document.visibilityState !== "visible") return;
+  try {
+    wakeLock = await navigator.wakeLock.request("screen");
+    wakeLock.addEventListener("release", () => { wakeLock = null; });
+  } catch (_) {}
+}
+
+async function midiPermissionGranted() {
+  if (!navigator.permissions || !navigator.permissions.query) return false;
+  try {
+    const status = await navigator.permissions.query({ name: "midi", sysex: false });
+    return status.state === "granted";
+  } catch (_) {
+    return false;
+  }
+}
+
+async function startMidi(auto) {
+  if (!navigator.requestMIDIAccess) {
+    setStatus("Web MIDI is not supported here. Use Chrome/Chromium (install Chrome on Android) or Firefox 108+ on desktop.", true);
+    return;
+  }
+  setStatus("Requesting MIDI access…");
+  try {
+    midiAccess = await navigator.requestMIDIAccess({ sysex: false });
+    midiAccess.onstatechange = refreshInputs;
+    if (timelineStart === null) timelineStart = currentClock();
+    startBtn.disabled = true;
+    reconnectBtn.disabled = false;
+    refreshInputs();
+    requestWakeLock();
+  } catch (err) {
+    if (auto) {
+      setStatus("MIDI not started.");
+      return;
+    }
+    const reason = err && (err.message || err.name) ? (err.message || err.name) : "denied";
+    setStatus("MIDI access failed: " + reason + ". Allow MIDI permission and retry.", true);
+  }
+}
+
+async function onReconnect() {
+  if (!midiAccess) {
+    await startMidi();
+    return;
+  }
+  refreshInputs();
+  requestWakeLock();
+}
+
+function draw() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const cssW = canvas.clientWidth;
+  const cssH = canvas.clientHeight;
+  if (cssW > 0 && cssH > 0) {
+    const bw = Math.round(cssW * dpr);
+    const bh = Math.round(cssH * dpr);
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const now = currentClock();
+    const spanMs = windowSec * 1000;
+    const t0 = now - spanMs;
+    if (!paused) evictEventsBefore(now - MAX_EVENT_AGE_MS);
+
+    ctx.fillStyle = "#0d1117";
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    if (!lanes.length) {
+      ctx.fillStyle = "#8b949e";
+      ctx.font = "14px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(midiAccess ? "Play a pad…" : "Tap Start MIDI, then play a pad", cssW / 2, cssH / 2);
+      requestAnimationFrame(draw);
+      return;
+    }
+
+    const labelW = Math.max(72, Math.min(150, cssW * 0.16));
+    const axisH = 22;
+    const plotLeft = labelW;
+    const plotRight = cssW - 10;
+    const plotW = Math.max(20, plotRight - plotLeft);
+    const laneH = Math.max(1, cssH - axisH) / lanes.length;
+
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "#21262d";
+    ctx.font = "11px system-ui, sans-serif";
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "center";
+    const measureLength = measureLengthMs(bpm);
+    const origin = timelineStart === null ? now : timelineStart;
+    const mStep = measureStep(spanMs, measureLength);
+    const firstMeasure = Math.max(0, Math.ceil((t0 - origin) / measureLength / mStep) * mStep);
+    for (let m = firstMeasure; ; m += mStep) {
+      const tick = origin + m * measureLength;
+      if (tick > now) break;
+      if (tick < t0) continue;
+      const x = timeToX(tick, t0, spanMs, plotLeft, plotW);
+      ctx.beginPath();
+      ctx.moveTo(x, axisH);
+      ctx.lineTo(x, cssH);
+      ctx.stroke();
+      ctx.fillStyle = "#8b949e";
+      ctx.fillText("M" + (m + 1), Math.min(cssW - 18, Math.max(plotLeft + 18, x)), 11);
+    }
+
+    ctx.font = Math.max(7, Math.min(11, laneH * 0.72)) + "px system-ui, sans-serif";
+    ctx.textAlign = "right";
+    for (let i = 0; i < lanes.length; i++) {
+      const note = lanes[i];
+      const top = axisH + i * laneH;
+      if (i % 2 === 0) {
+        ctx.fillStyle = "rgba(255,255,255,0.018)";
+        ctx.fillRect(plotLeft, top, plotW, laneH);
+      }
+      ctx.beginPath();
+      ctx.moveTo(0, top);
+      ctx.lineTo(cssW, top);
+      ctx.strokeStyle = "#21262d";
+      ctx.stroke();
+      ctx.fillStyle = "#c9d1d9";
+      const label = fitText(ctx, note + " " + (GM_DRUMS[note] || "Note"), labelW - 12);
+      ctx.fillText(label, plotLeft - 8, top + laneH / 2);
+    }
+
+    const radius = Math.max(1.5, Math.min(4.5, laneH * 0.16));
+    const pad = Math.min(4, Math.max(0, laneH * 0.1));
+    for (let i = lowerBoundEvent(t0); i < eventCount; i++) {
+      const idx = ringIndex(i);
+      const lane = laneIndex.get(eventNotes[idx]);
+      if (lane === undefined) continue;
+      const laneTop = axisH + lane * laneH;
+      const yTop = laneTop + pad + radius;
+      const yBottom = laneTop + laneH - pad - radius;
+      const y = yBottom - ((Math.max(1, Math.min(127, eventVels[idx])) - 1) / 126) * Math.max(0, yBottom - yTop);
+      const x = timeToX(eventTimes[idx], t0, spanMs, plotLeft, plotW);
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = colorFor(eventNotes[idx]);
+      ctx.fill();
+    }
+
+    ctx.beginPath();
+    ctx.moveTo(plotRight, axisH);
+    ctx.lineTo(plotRight, cssH);
+    ctx.strokeStyle = "rgba(88,166,255,0.35)";
+    ctx.stroke();
+  }
+  requestAnimationFrame(draw);
+}
+
+function selftest() {
+  const failures = [];
+  const check = (name, ok) => { if (!ok) failures.push("FAIL " + name); };
+  const hit = parseHit(new Uint8Array([0x90, 36, 100]));
+  check("note-on", hit && hit.note === 36 && hit.vel === 100);
+  check("note-off", parseHit(new Uint8Array([0x80, 36, 0])) === null);
+  check("vel-0", parseHit(new Uint8Array([0x90, 36, 0])) === null);
+  check("cc", parseHit(new Uint8Array([0xb0, 4, 64])) === null);
+  check("time-epoch", normalizeTime(1.7e12, 123.4) === 123.4);
+  check("time-ok", normalizeTime(120, 123.4) === 120);
+  check("time-future", normalizeTime(130, 123.4) === 123.4);
+  check("time-bad", normalizeTime(NaN, 123.4) === 123.4);
+  const testLanes = [];
+  const testIndex = new Map();
+  for (const note of [42, 36, 38, 42, 200]) ensureLane(testLanes, testIndex, note);
+  check("lane-order", testLanes.join(",") === "36,38,42,200");
+  check("lane-index", testIndex.get(36) === 0 && testIndex.get(38) === 1 && testIndex.get(42) === 2 && testIndex.get(200) === 3);
+  clearEvents();
+  pushEvent(1000, 36, 100);
+  pushEvent(2000, 38, 90);
+  pushEvent(3000, 36, 80);
+  check("ring-bounds", lowerBoundEvent(0) === 0 && lowerBoundEvent(2000) === 1 && lowerBoundEvent(4000) === 3);
+  check("ring-query", queryEvents(1000, 3000).length === 3 && queryEvents(1500, 3000, 36).length === 1);
+  evictEventsBefore(2000);
+  check("ring-evict", eventCount === 2 && eventTimeAt(0) === 2000 && eventTimeAt(1) === 3000);
+  clearEvents();
+  for (let i = 0; i <= MAX_EVENT_COUNT + 2; i++) pushEvent(i, 36, 50);
+  check("ring-wrap", eventCount === MAX_EVENT_COUNT && eventTimeAt(0) === 3 && eventTimeAt(eventCount - 1) === MAX_EVENT_COUNT + 2 && lowerBoundEvent(3) === 0);
+  clearEvents();
+  check("measure-length", measureLengthMs(80) === 3000 && measureLengthMs(120) === 2000);
+  check("measure-step", measureStep(10000, measureLengthMs(80)) === 1 && measureStep(120000, measureLengthMs(80)) === 8);
+  check("bpm-clamp", clampBpm(0) === MIN_BPM && clampBpm(9999) === MAX_BPM && clampBpm(80) === 80);
+  check("time-x", timeToX(11000, 10000, 10000, 100, 1000) === 200 && timeToX(20000, 10000, 10000, 100, 1000) === 1100);
+  if (failures.length) {
+    document.body.insertAdjacentHTML("beforeend", '<pre style="position:fixed;left:8px;bottom:8px;z-index:9;margin:0;padding:8px;background:#3d1417;color:#ffb3ba;font:12px monospace">' + failures.join("\n") + "</pre>");
+  } else {
+    console.log("selftest ok");
+  }
+}
+
+startBtn.addEventListener("click", () => startMidi());
+reconnectBtn.addEventListener("click", onReconnect);
+pauseBtn.addEventListener("click", togglePause);
+clearBtn.addEventListener("click", () => {
+  clearEvents();
+  lastEl.textContent = "";
+  timelineStart = currentClock();
+  lastEventT = timelineStart;
+});
+bpmInput.addEventListener("change", () => {
+  const value = parseFloat(bpmInput.value);
+  if (!setBpm(value, true)) bpmInput.value = String(bpm);
+});
+zoomInBtn.addEventListener("click", () => setSpan(windowSec / 1.25));
+zoomOutBtn.addEventListener("click", () => setSpan(windowSec * 1.25));
+canvas.addEventListener("wheel", (e) => {
+  if (!e.deltaY) return;
+  e.preventDefault();
+  setSpan(windowSec * (e.deltaY > 0 ? 1.15 : 1 / 1.15));
+}, { passive: false });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && midiAccess && !wakeLock) requestWakeLock();
+});
+
+setBpm(loadSettings().bpm, false);
+setSpan(windowSec);
+if (new URLSearchParams(location.search).has("selftest")) selftest();
+midiPermissionGranted().then((granted) => {
+  if (granted) startMidi(true);
+});
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
