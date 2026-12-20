@@ -180,12 +180,19 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
   background: #1f6feb;
   border-color: #388bfd;
 }
-.delete-btn {
+.delete-btn,
+.move-btn {
   min-height: 32px;
-  padding: 4px 10px;
+  padding: 4px 8px;
   font-size: 16px;
   line-height: 1;
 }
+.drum-row {
+  padding: 2px 4px;
+  border-radius: 6px;
+}
+.drum-row.selected { background: rgba(88, 166, 255, 0.14); }
+.drum-row.selected .drum-name { border-color: #388bfd; }
 </style>
 </head>
 <body>
@@ -213,6 +220,8 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
 <dialog id="settingsDialog" class="settings">
   <div class="settings-head">
     <h2>Drums</h2>
+    <button id="moveUpBtn" type="button" class="move-btn" aria-label="Move selected drum up" disabled>↑</button>
+    <button id="moveDownBtn" type="button" class="move-btn" aria-label="Move selected drum down" disabled>↓</button>
     <button id="addDrumBtn" type="button">+ Add drum</button>
     <button id="closeSettingsBtn" type="button">Done</button>
   </div>
@@ -221,6 +230,8 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
 <script>
 const MIN_SPAN = 0.5;
 const MAX_SPAN = 120;
+const EVENT_BAR_WIDTH = 3;
+const CM_PX = 96 / 2.54;
 const MAX_EVENT_AGE_MS = 10 * 60 * 1000;
 const MAX_EVENT_COUNT = 1 << 18;
 const BEATS_PER_MEASURE = 4;
@@ -228,6 +239,7 @@ const MIN_BPM = 20;
 const MAX_BPM = 400;
 const DEFAULT_BPM = 80;
 const SETTINGS_KEY = "drumview.settings";
+const WINDOW_SETTINGS_PREFIX = "drumview.settings:";
 
 const startBtn = document.getElementById("startBtn");
 const reconnectBtn = document.getElementById("reconnectBtn");
@@ -236,6 +248,8 @@ const clearBtn = document.getElementById("clearBtn");
 const settingsBtn = document.getElementById("settingsBtn");
 const settingsDialog = document.getElementById("settingsDialog");
 const drumListEl = document.getElementById("drumList");
+const moveUpBtn = document.getElementById("moveUpBtn");
+const moveDownBtn = document.getElementById("moveDownBtn");
 const addDrumBtn = document.getElementById("addDrumBtn");
 const closeSettingsBtn = document.getElementById("closeSettingsBtn");
 const bpmInput = document.getElementById("bpmInput");
@@ -256,6 +270,7 @@ const colorCache = new Map();
 let drums = [];
 let nextDrumId = 1;
 let learnDrumId = null;
+let selectedDrumId = null;
 
 let midiAccess = null;
 let wakeLock = null;
@@ -388,8 +403,18 @@ function clampBpm(value) {
   return Math.max(MIN_BPM, Math.min(MAX_BPM, value));
 }
 
+function beatLengthMs(tempo) {
+  return 60000 / tempo;
+}
+
 function measureLengthMs(tempo) {
   return (60000 / tempo) * BEATS_PER_MEASURE;
+}
+
+function markerMetrics(laneH) {
+  const pad = Math.min(2, laneH * 0.05);
+  const available = Math.max(1, laneH - pad * 2);
+  return { pad, maxHeight: Math.min(available * 0.8, CM_PX) };
 }
 
 function measureStep(spanMs, measureLength) {
@@ -399,32 +424,62 @@ function measureStep(spanMs, measureLength) {
   return 128;
 }
 
-function loadSettings() {
+function parseSettings(raw) {
+  if (!raw) return null;
   try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
-    if (raw) {
-      const data = JSON.parse(raw);
-      if (data && typeof data === "object") {
-        const drums = Array.isArray(data.drums) ? normalizeDrums(data.drums) : defaultDrums();
-        for (const drum of drums) {
-          if (drum.name === "open hh" && drum.note === 46 && !drums.some((other) => other !== drum && other.note === 42)) {
-            drum.name = "closed hh";
-            drum.note = 42;
-          }
-        }
-        return {
-          bpm: Number.isFinite(data.bpm) ? clampBpm(data.bpm) : DEFAULT_BPM,
-          drums
-        };
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== "object") return null;
+    const drums = Array.isArray(data.drums) ? normalizeDrums(data.drums) : defaultDrums();
+    for (const drum of drums) {
+      if (drum.name === "open hh" && drum.note === 46 && !drums.some((other) => other !== drum && other.note === 42)) {
+        drum.name = "closed hh";
+        drum.note = 42;
       }
     }
+    return {
+      bpm: Number.isFinite(data.bpm) ? clampBpm(data.bpm) : DEFAULT_BPM,
+      drums,
+      selectedDrumId: Number.isInteger(data.selectedDrumId) && drums.some((d) => d.id === data.selectedDrumId) ? data.selectedDrumId : null,
+      savedAt: Number.isFinite(data.savedAt) ? data.savedAt : 0
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function readStorageSettings(storageName) {
+  try {
+    return parseSettings(window[storageName].getItem(SETTINGS_KEY));
+  } catch (_) {
+    return null;
+  }
+}
+
+function loadSettings() {
+  const candidates = [readStorageSettings("localStorage"), readStorageSettings("sessionStorage")];
+  try {
+    if (typeof window.name === "string" && window.name.startsWith(WINDOW_SETTINGS_PREFIX)) {
+      candidates.push(parseSettings(window.name.slice(WINDOW_SETTINGS_PREFIX.length)));
+    }
   } catch (_) {}
-  return { bpm: DEFAULT_BPM, drums: defaultDrums() };
+  let best = null;
+  for (const candidate of candidates) {
+    if (candidate && (!best || candidate.savedAt > best.savedAt)) best = candidate;
+  }
+  if (best) return { bpm: best.bpm, drums: best.drums, selectedDrumId: best.selectedDrumId };
+  return { bpm: DEFAULT_BPM, drums: defaultDrums(), selectedDrumId: null };
 }
 
 function saveSettings() {
+  const raw = JSON.stringify({ bpm, drums, selectedDrumId, savedAt: Date.now() });
   try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ bpm, drums }));
+    localStorage.setItem(SETTINGS_KEY, raw);
+  } catch (_) {}
+  try {
+    sessionStorage.setItem(SETTINGS_KEY, raw);
+  } catch (_) {}
+  try {
+    window.name = WINDOW_SETTINGS_PREFIX + raw;
   } catch (_) {}
 }
 
@@ -569,11 +624,45 @@ function toggleLearn(id) {
   updateLearnStatus();
 }
 
+function selectedDrumIndex() {
+  return drums.findIndex((drum) => drum.id === selectedDrumId);
+}
+
+function updateMoveButtons() {
+  const index = selectedDrumIndex();
+  moveUpBtn.disabled = index <= 0;
+  moveDownBtn.disabled = index < 0 || index >= drums.length - 1;
+}
+
+function selectDrum(id) {
+  if (selectedDrumId === id) return;
+  selectedDrumId = id;
+  for (const row of drumListEl.children) {
+    row.classList.toggle("selected", Number(row.dataset.id) === id);
+  }
+  updateMoveButtons();
+  saveSettings();
+}
+
+function moveSelectedDrum(delta) {
+  const from = selectedDrumIndex();
+  const to = from + delta;
+  if (from < 0 || to < 0 || to >= drums.length) return;
+  const [moved] = drums.splice(from, 1);
+  drums.splice(to, 0, moved);
+  saveSettings();
+  renderDrumList();
+  const row = drumListEl.querySelector(".drum-row.selected");
+  if (row) row.scrollIntoView({ block: "nearest" });
+}
+
 function renderDrumList() {
   drumListEl.textContent = "";
   for (const drum of drums) {
     const row = document.createElement("div");
-    row.className = "drum-row";
+    row.className = "drum-row" + (drum.id === selectedDrumId ? " selected" : "");
+    row.dataset.id = String(drum.id);
+    row.addEventListener("focusin", () => selectDrum(drum.id));
 
     const enabled = document.createElement("input");
     enabled.type = "checkbox";
@@ -589,6 +678,7 @@ function renderDrumList() {
     name.className = "drum-name";
     name.value = drum.name;
     name.setAttribute("aria-label", "Drum name");
+    name.addEventListener("focus", () => selectDrum(drum.id));
     name.addEventListener("input", () => {
       drum.name = name.value;
       saveSettings();
@@ -615,6 +705,7 @@ function renderDrumList() {
         learnDrumId = null;
         updateLearnStatus();
       }
+      if (selectedDrumId === drum.id) selectedDrumId = null;
       saveSettings();
       renderDrumList();
     });
@@ -622,17 +713,32 @@ function renderDrumList() {
     row.append(enabled, name, note, learn, remove);
     drumListEl.append(row);
   }
+  updateMoveButtons();
 }
 
 function addDrum() {
-  drums.push({
-    id: nextDrumId++,
+  const id = nextDrumId++;
+  const newDrum = {
+    id,
     name: "drum " + (drums.length + 1),
     note: null,
     enabled: true
-  });
+  };
+  const selectedIndex = selectedDrumIndex();
+  if (selectedIndex >= 0) drums.splice(selectedIndex + 1, 0, newDrum);
+  else drums.push(newDrum);
+  selectedDrumId = id;
   saveSettings();
   renderDrumList();
+  const row = drumListEl.querySelector(".drum-row.selected");
+  if (!row) return;
+  row.scrollIntoView({ block: "nearest" });
+  const nameInput = row.querySelector(".drum-name");
+  if (nameInput) {
+    nameInput.focus();
+    nameInput.select();
+    row.scrollIntoView({ block: "nearest" });
+  }
 }
 
 function refreshInputs() {
@@ -797,7 +903,24 @@ function draw() {
     ctx.textBaseline = "middle";
     ctx.textAlign = "center";
     const measureLength = measureLengthMs(bpm);
+    const beatLength = beatLengthMs(bpm);
     const origin = timelineStart === null ? liveNow : timelineStart;
+    ctx.strokeStyle = "#30363d";
+    ctx.setLineDash([2, 4]);
+    ctx.beginPath();
+    const firstBeat = Math.max(0, Math.ceil((t0 - origin) / beatLength));
+    for (let b = firstBeat; ; b++) {
+      const tick = origin + b * beatLength;
+      if (tick > viewEnd) break;
+      if (tick < t0) continue;
+      if (b % BEATS_PER_MEASURE === 0) continue;
+      const x = timeToX(tick, t0, spanMs, plotLeft, plotW);
+      ctx.moveTo(x, axisH);
+      ctx.lineTo(x, cssH);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = "#21262d";
     const mStep = measureStep(spanMs, measureLength);
     const firstMeasure = Math.max(0, Math.ceil((t0 - origin) / measureLength / mStep) * mStep);
     for (let m = firstMeasure; ; m += mStep) {
@@ -832,22 +955,19 @@ function draw() {
       ctx.fillText(label, plotLeft - 8, top + laneH / 2);
     }
 
-    const radius = Math.max(1.5, Math.min(4.5, laneH * 0.16));
-    const pad = Math.min(4, Math.max(0, laneH * 0.1));
+    const { pad: markerPad, maxHeight } = markerMetrics(laneH);
     const endIndex = upperBoundEvent(viewEnd);
     for (let i = lowerBoundEvent(t0); i < endIndex; i++) {
       const idx = ringIndex(i);
       const lane = laneByNote.get(eventNotes[idx]);
       if (lane === undefined) continue;
       const laneTop = axisH + lane * laneH;
-      const yTop = laneTop + pad + radius;
-      const yBottom = laneTop + laneH - pad - radius;
-      const y = yBottom - ((Math.max(1, Math.min(127, eventVels[idx])) - 1) / 126) * Math.max(0, yBottom - yTop);
+      const base = laneTop + laneH - markerPad;
+      const vel = Math.max(1, Math.min(127, eventVels[idx]));
+      const height = Math.max(1, (vel / 127) * maxHeight);
       const x = timeToX(eventTimes[idx], t0, spanMs, plotLeft, plotW);
-      ctx.beginPath();
-      ctx.arc(x, y, radius, 0, Math.PI * 2);
       ctx.fillStyle = colorFor(eventNotes[idx]);
-      ctx.fill();
+      ctx.fillRect(x - EVENT_BAR_WIDTH / 2, base - height, EVENT_BAR_WIDTH, height);
     }
 
     ctx.beginPath();
@@ -889,8 +1009,12 @@ function selftest() {
   for (let i = 0; i <= MAX_EVENT_COUNT + 2; i++) pushEvent(i, 36, 50);
   check("ring-wrap", eventCount === MAX_EVENT_COUNT && eventTimeAt(0) === 3 && eventTimeAt(eventCount - 1) === MAX_EVENT_COUNT + 2 && lowerBoundEvent(3) === 0);
   clearEvents();
+  check("beat-length", beatLengthMs(80) === 750 && measureLengthMs(80) === 4 * beatLengthMs(80));
   check("measure-length", measureLengthMs(80) === 3000 && measureLengthMs(120) === 2000);
   check("measure-step", measureStep(10000, measureLengthMs(80)) === 1 && measureStep(120000, measureLengthMs(80)) === 8);
+  const largeMarker = markerMetrics(100);
+  const smallMarker = markerMetrics(20);
+  check("marker-height", largeMarker.maxHeight === CM_PX && Math.abs(smallMarker.maxHeight - 14.4) < 1e-9);
   check("bpm-clamp", clampBpm(0) === MIN_BPM && clampBpm(9999) === MAX_BPM && clampBpm(80) === 80);
   check("time-x", timeToX(11000, 10000, 10000, 100, 1000) === 200 && timeToX(20000, 10000, 10000, 100, 1000) === 1100);
   check("zoom-anchor", zoomedEnd(10000, 10000, 0.25, 5000) === 6250);
@@ -926,6 +1050,8 @@ settingsDialog.addEventListener("click", (e) => {
   if (e.target === settingsDialog) settingsDialog.close();
 });
 addDrumBtn.addEventListener("click", addDrum);
+moveUpBtn.addEventListener("click", () => moveSelectedDrum(-1));
+moveDownBtn.addEventListener("click", () => moveSelectedDrum(1));
 bpmInput.addEventListener("change", () => {
   const value = parseFloat(bpmInput.value);
   if (!setBpm(value, true)) bpmInput.value = String(bpm);
@@ -982,6 +1108,7 @@ document.addEventListener("visibilitychange", () => {
 const initialSettings = loadSettings();
 setBpm(initialSettings.bpm, false);
 drums = initialSettings.drums;
+selectedDrumId = initialSettings.selectedDrumId;
 nextDrumId = drums.reduce((max, drum) => Math.max(max, drum.id), 0) + 1;
 setSpan(windowSec);
 if (new URLSearchParams(location.search).has("selftest")) selftest();
