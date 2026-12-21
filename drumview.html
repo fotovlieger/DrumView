@@ -179,7 +179,8 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
   font-variant-numeric: tabular-nums;
   color: #8b949e;
 }
-.learn-btn.active {
+.learn-btn.active,
+#metronomeBtn.active {
   background: #1f6feb;
   border-color: #388bfd;
 }
@@ -201,10 +202,12 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
     <button id="startBtn" type="button">Start MIDI</button>
     <button id="reconnectBtn" type="button" disabled>Reconnect</button>
     <button id="pauseBtn" type="button">Pause</button>
+    <button id="metronomeBtn" type="button" aria-pressed="false">Metronome</button>
     <button id="clearBtn" type="button">Clear</button>
     <button id="saveSessionBtn" type="button">Save session</button>
     <button id="loadSessionBtn" type="button">Load session</button>
     <button id="settingsBtn" type="button">Settings</button>
+    <button id="unitBtn" type="button" aria-label="Toggle time unit" aria-pressed="false">Unit: s</button>
     <label class="bpm">BPM <input id="bpmInput" type="number" inputmode="numeric" min="20" max="400" step="1" value="80" aria-label="Tempo in BPM"></label>
     <button id="zoomInBtn" type="button" aria-label="Zoom in time">+</button>
     <span id="spanLabel">10.000</span>
@@ -242,6 +245,8 @@ const LANE_MAX_PX = CM_PX * 0.75;
 const MARKER_LABEL_DROP_PX = CM_PX * 0.8;
 const MARKER_SNAP_PX = 6;
 const MARKER_CLICK_PX = 4;
+const LABEL_MIN_GAP_PX = 8;
+const LABEL_ARROW_GAP_PX = 22;
 const BEAT_DASH = [2, 4];
 const MAX_EVENT_AGE_MS = 10 * 60 * 1000;
 const MAX_EVENT_COUNT = 1 << 18;
@@ -261,11 +266,13 @@ const SESSION_FILE_TYPES = [
 const startBtn = document.getElementById("startBtn");
 const reconnectBtn = document.getElementById("reconnectBtn");
 const pauseBtn = document.getElementById("pauseBtn");
+const metronomeBtn = document.getElementById("metronomeBtn");
 const clearBtn = document.getElementById("clearBtn");
 const saveSessionBtn = document.getElementById("saveSessionBtn");
 const loadSessionBtn = document.getElementById("loadSessionBtn");
 const loadSessionInput = document.getElementById("loadSessionInput");
 const settingsBtn = document.getElementById("settingsBtn");
+const unitBtn = document.getElementById("unitBtn");
 const settingsDialog = document.getElementById("settingsDialog");
 const drumListEl = document.getElementById("drumList");
 const moveUpBtn = document.getElementById("moveUpBtn");
@@ -289,9 +296,17 @@ let roster = null;
 let midiAccess = null;
 let wakeLock = null;
 let bpm = DEFAULT_BPM;
+let timeUnit = "seconds";
 let lastFileHandle = null;
 let timeMarkers = [];
 let markerLabelRects = [];
+let metronomeOn = false;
+let metronomeTimer = null;
+let metronomeNextT = null;
+let metronomeNextIndex = 0;
+let metronomeOrigin = null;
+let metronomeBeatMs = 0;
+let audioCtx = null;
 
 function parseHit(data) {
   if (!data || data.length < 3) return null;
@@ -410,8 +425,13 @@ function timeToX(t, t0, spanMs, left, width) {
   return left + ((t - t0) / spanMs) * width;
 }
 
-function formatSeconds(ms) {
-  return (ms / 1000).toFixed(3);
+function formatTime(ms) {
+  const value = timeUnit === "quarter" ? ms / beatLengthMs(bpm) : ms / 1000;
+  return value.toFixed(3);
+}
+
+function nextBeatIndex(t, origin, beatMs) {
+  return Math.max(0, Math.ceil((t - origin) / beatMs));
 }
 
 class EventRing {
@@ -597,6 +617,7 @@ function setBpm(value, persist) {
   bpm = clampBpm(value);
   bpmInput.value = String(bpm);
   if (persist) saveSettings();
+  updateSpanLabel(timeline.spanSec);
   return true;
 }
 
@@ -654,7 +675,15 @@ function clampSpan(sec) {
 }
 
 function updateSpanLabel(spanSec) {
-  spanLabel.textContent = formatSeconds(spanSec * 1000);
+  spanLabel.textContent = formatTime(spanSec * 1000);
+}
+
+function updateTimeUnitButton() {
+  const quarter = timeUnit === "quarter";
+  unitBtn.textContent = quarter ? "Unit: ♩" : "Unit: s";
+  unitBtn.setAttribute("aria-pressed", String(quarter));
+  unitBtn.title = quarter ? "Showing quarter notes; click for seconds" : "Showing seconds; click for quarter notes";
+  updateSpanLabel(timeline.spanSec);
 }
 
 function zoomedEnd(end, spanMs, ratio, newSpanMs) {
@@ -1237,6 +1266,76 @@ function onMidiMessage(e) {
   lastEl.textContent = "Note " + hit.note + "  Vel " + hit.vel;
 }
 
+function scheduleMetronomeClick(audioTime, accent) {
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = "square";
+  osc.frequency.value = accent ? 1600 : 1000;
+  gain.gain.setValueAtTime(0.0001, audioTime);
+  gain.gain.exponentialRampToValueAtTime(accent ? 0.22 : 0.12, audioTime + 0.002);
+  gain.gain.exponentialRampToValueAtTime(0.0001, audioTime + 0.045);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start(audioTime);
+  osc.stop(audioTime + 0.05);
+}
+
+function metronomeTick() {
+  if (!metronomeOn || !audioCtx || audioCtx.state !== "running") return;
+  if (timeline.paused) {
+    metronomeNextT = null;
+    return;
+  }
+  const origin = timeline.origin;
+  if (origin === null) return;
+  const nowT = timeline.now();
+  const beatMs = beatLengthMs(bpm);
+  if (metronomeNextT === null || metronomeNextT < nowT - 1 || origin !== metronomeOrigin || beatMs !== metronomeBeatMs) {
+    metronomeOrigin = origin;
+    metronomeBeatMs = beatMs;
+    metronomeNextIndex = nextBeatIndex(nowT, origin, beatMs);
+    metronomeNextT = origin + metronomeNextIndex * beatMs;
+  }
+  while (metronomeNextT <= nowT + 100) {
+    const delaySec = Math.max(0, (metronomeNextT - nowT) / 1000);
+    scheduleMetronomeClick(audioCtx.currentTime + delaySec, metronomeNextIndex % BEATS_PER_MEASURE === 0);
+    metronomeNextT += beatMs;
+    metronomeNextIndex++;
+  }
+}
+
+function updateMetronomeButton() {
+  metronomeBtn.classList.toggle("active", metronomeOn);
+  metronomeBtn.setAttribute("aria-pressed", String(metronomeOn));
+}
+
+async function toggleMetronome() {
+  if (metronomeOn) {
+    metronomeOn = false;
+    if (metronomeTimer !== null) {
+      clearInterval(metronomeTimer);
+      metronomeTimer = null;
+    }
+    metronomeNextT = null;
+    updateMetronomeButton();
+    if (audioCtx) audioCtx.suspend();
+    return;
+  }
+  const AudioCtor = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtor) {
+    setStatus("Audio is not supported here.", true);
+    return;
+  }
+  if (!audioCtx) audioCtx = new AudioCtor();
+  if (audioCtx.state === "suspended") await audioCtx.resume();
+  timeline.ensureOrigin();
+  metronomeOn = true;
+  metronomeNextT = null;
+  updateMetronomeButton();
+  metronomeTimer = setInterval(metronomeTick, 25);
+  metronomeTick();
+}
+
 async function requestWakeLock() {
   if (!("wakeLock" in navigator) || document.visibilityState !== "visible") return;
   try {
@@ -1350,6 +1449,12 @@ function drawLanes(view) {
     const label = fitText(ctx, drum.name || "drum", labelW - 12);
     ctx.fillText(label, 6, top + laneH / 2);
   }
+  const bottom = axisH + visibleDrums.length * laneH;
+  ctx.beginPath();
+  ctx.moveTo(0, bottom);
+  ctx.lineTo(cssW, bottom);
+  ctx.strokeStyle = "#21262d";
+  ctx.stroke();
 }
 
 function drawMarkers(view) {
@@ -1383,7 +1488,7 @@ function drawMarkers(view) {
         const prevX = timeToX(prevTime[lane], t0, spanMs, plotLeft, plotW);
         const text = hitIntervalText(prevTime[lane], t);
         const textWidth = ctx.measureText(text).width;
-        if (x - prevX >= textWidth + 22) {
+        if (x - prevX >= textWidth + LABEL_MIN_GAP_PX) {
           labels.push({ x: (prevX + x) / 2, y: base, text, prevX, nextX: x, half: textWidth / 2 });
         }
       }
@@ -1396,15 +1501,15 @@ function drawMarkers(view) {
   if (!labels.length) return;
   ctx.font = intervalFont + "px system-ui, sans-serif";
   ctx.textAlign = "center";
-  const arrowYOffset = intervalFont / 2;
   ctx.strokeStyle = "#8b949e";
   ctx.beginPath();
   for (const label of labels) {
-    addArrowPath(ctx, label.x - label.half - 3, label.prevX + EVENT_BAR_WIDTH / 2 + 3, label.y - arrowYOffset);
-    addArrowPath(ctx, label.x + label.half + 3, label.nextX - EVENT_BAR_WIDTH / 2 - 3, label.y - arrowYOffset);
+    if (label.nextX - label.prevX < label.half * 2 + LABEL_ARROW_GAP_PX) continue;
+    addArrowPath(ctx, label.x - label.half - 3, label.prevX + EVENT_BAR_WIDTH / 2 + 3, label.y);
+    addArrowPath(ctx, label.x + label.half + 3, label.nextX - EVENT_BAR_WIDTH / 2 - 3, label.y);
   }
   ctx.stroke();
-  ctx.textBaseline = "bottom";
+  ctx.textBaseline = "middle";
   ctx.fillStyle = "#8b949e";
   for (const label of labels) ctx.fillText(label.text, label.x, label.y);
 }
@@ -1419,7 +1524,7 @@ function addArrowPath(ctx, fromX, toX, y) {
 }
 
 function hitIntervalText(prevT, t) {
-  return formatSeconds(t - prevT);
+  return formatTime(t - prevT);
 }
 
 function drawEdge(view) {
@@ -1499,11 +1604,11 @@ function placeTimeMarker(clientX, clientY) {
 }
 
 function formatMarkerLabel(t, origin) {
-  return formatSeconds(t - (origin === null ? t : origin));
+  return formatTime(t - (origin === null ? t : origin));
 }
 
 function markerIntervalText(a, b) {
-  return formatSeconds(b - a);
+  return formatTime(b - a);
 }
 
 function drawTimeMarkers(view) {
@@ -1511,8 +1616,8 @@ function drawTimeMarkers(view) {
   if (!timeMarkers.length) return;
   const { ctx, cssW, cssH, t0, viewEnd, spanMs, plotLeft, plotRight, plotW, axisH, laneH, visibleDrums } = view;
   const origin = timeline.origin;
-  const labelY = axisH + visibleDrums.length * laneH + MARKER_LABEL_DROP_PX;
-  const lineEnd = Math.min(cssH, labelY + 20);
+  const labelY = axisH + visibleDrums.length * laneH + MARKER_LABEL_DROP_PX - laneH / 2;
+  const lineEnd = Math.min(cssH, labelY);
   const visible = [];
   for (let i = 0; i < timeMarkers.length; i++) {
     const marker = timeMarkers[i];
@@ -1538,21 +1643,24 @@ function drawTimeMarkers(view) {
     marker.text = marker.source.label || formatMarkerLabel(marker.t, origin);
     marker.width = ctx.measureText(marker.text).width;
     marker.labelX = Math.max(marker.width / 2 + 2, Math.min(cssW - marker.width / 2 - 2, marker.x));
+    const rect = { x: marker.labelX - marker.width / 2 - 2, y: labelY - 7, w: marker.width + 4, h: 14, index: marker.index };
+    if (markerLabelRects.some((drawn) => rect.x < drawn.x + drawn.w && rect.x + rect.w > drawn.x && rect.y < drawn.y + drawn.h && rect.y + rect.h > drawn.y)) continue;
     ctx.fillStyle = "#0d1117";
-    ctx.fillRect(marker.labelX - marker.width / 2 - 2, labelY - 7, marker.width + 4, 14);
+    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    ctx.strokeStyle = "rgba(240,136,62,0.7)";
+    ctx.strokeRect(rect.x + 0.5, rect.y + 0.5, rect.w - 1, rect.h - 1);
     ctx.fillStyle = "#f0883e";
     ctx.fillText(marker.text, marker.labelX, labelY);
-    markerLabelRects.push({ x: marker.labelX - marker.width / 2 - 2, y: labelY - 7, w: marker.width + 4, h: 14, index: marker.index });
+    markerLabelRects.push(rect);
   }
-  const deltaY = labelY + 20;
-  if (deltaY > cssH) return;
+  const deltaY = labelY - 9;
   const pending = [];
   for (let i = 1; i < visible.length; i++) {
     const prev = visible[i - 1];
     const curr = visible[i];
     const text = markerIntervalText(prev.t, curr.t);
     const width = ctx.measureText(text).width;
-    if (curr.x - prev.x >= width + 22) {
+    if (curr.x - prev.x >= width + LABEL_MIN_GAP_PX) {
       pending.push({ text, width, x: (prev.x + curr.x) / 2, prevX: prev.x, nextX: curr.x });
     }
   }
@@ -1560,6 +1668,7 @@ function drawTimeMarkers(view) {
   ctx.strokeStyle = "#8b949e";
   ctx.beginPath();
   for (const item of pending) {
+    if (item.nextX - item.prevX < item.width + LABEL_ARROW_GAP_PX) continue;
     addArrowPath(ctx, item.x - item.width / 2 - 3, item.prevX + 3.5, deltaY - 6);
     addArrowPath(ctx, item.x + item.width / 2 + 3, item.nextX - 3.5, deltaY - 6);
   }
@@ -1693,6 +1802,11 @@ function selftest() {
   testTimeline.lastEventT = 1000;
   check("timeline-event", testTimeline.eventTimestamp(1500, 2000) === 1500 && testTimeline.eventTimestamp(1200, 2000) === 1500);
   check("beat-length", beatLengthMs(80) === 750 && measureLengthMs(80) === 4 * beatLengthMs(80));
+  check("metronome-beat", nextBeatIndex(1001, 1000, 750) === 1 && nextBeatIndex(2500, 1000, 750) === 2 && nextBeatIndex(500, 1000, 750) === 0);
+  const savedUnit = timeUnit;
+  timeUnit = "quarter";
+  check("time-unit", formatTime(beatLengthMs(bpm) * 1.5) === "1.500" && formatTime(beatLengthMs(bpm) * 2) === "2.000");
+  timeUnit = savedUnit;
   check("measure-length", measureLengthMs(80) === 3000 && measureLengthMs(120) === 2000);
   check("measure-step", measureStep(10000, measureLengthMs(80)) === 1 && measureStep(120000, measureLengthMs(80)) === 8);
   const largeMarker = markerMetrics(100);
@@ -1722,6 +1836,7 @@ function selftest() {
 startBtn.addEventListener("click", () => startMidi());
 reconnectBtn.addEventListener("click", onReconnect);
 pauseBtn.addEventListener("click", togglePause);
+metronomeBtn.addEventListener("click", toggleMetronome);
 clearBtn.addEventListener("click", () => {
   eventRing.clear();
   timeMarkers = [];
@@ -1769,6 +1884,10 @@ moveDownBtn.addEventListener("click", () => moveSelectedDrum(1));
 bpmInput.addEventListener("change", () => {
   const value = parseFloat(bpmInput.value);
   if (!setBpm(value, true)) bpmInput.value = String(bpm);
+});
+unitBtn.addEventListener("click", () => {
+  timeUnit = timeUnit === "quarter" ? "seconds" : "quarter";
+  updateTimeUnitButton();
 });
 zoomInBtn.addEventListener("click", () => timeline.setSpan(timeline.spanSec / 1.25));
 zoomOutBtn.addEventListener("click", () => timeline.setSpan(timeline.spanSec * 1.25));
