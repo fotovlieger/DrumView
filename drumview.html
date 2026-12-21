@@ -1377,7 +1377,7 @@ function drawMarkers(view) {
         const prevX = timeToX(prevTime[lane], t0, spanMs, plotLeft, plotW);
         const text = hitIntervalText(prevTime[lane], t);
         const textWidth = ctx.measureText(text).width;
-        if (x - prevX >= textWidth + 18) {
+        if (x - prevX >= textWidth + 22) {
           labels.push({ x: (prevX + x) / 2, y: base, text, prevX, nextX: x, half: textWidth / 2 });
         }
       }
@@ -1394,8 +1394,8 @@ function drawMarkers(view) {
   ctx.strokeStyle = "#8b949e";
   ctx.beginPath();
   for (const label of labels) {
-    addArrowPath(ctx, label.x - label.half - 1, label.prevX + EVENT_BAR_WIDTH / 2 + 3, label.y - arrowYOffset);
-    addArrowPath(ctx, label.x + label.half + 1, label.nextX - EVENT_BAR_WIDTH / 2 - 3, label.y - arrowYOffset);
+    addArrowPath(ctx, label.x - label.half - 3, label.prevX + EVENT_BAR_WIDTH / 2 + 3, label.y - arrowYOffset);
+    addArrowPath(ctx, label.x + label.half + 3, label.nextX - EVENT_BAR_WIDTH / 2 - 3, label.y - arrowYOffset);
   }
   ctx.stroke();
   ctx.textBaseline = "bottom";
@@ -1546,7 +1546,7 @@ function drawTimeMarkers(view) {
     const curr = visible[i];
     const text = markerIntervalText(prev.t, curr.t);
     const width = ctx.measureText(text).width;
-    if (curr.x - prev.x >= width + 18) {
+    if (curr.x - prev.x >= width + 22) {
       pending.push({ text, width, x: (prev.x + curr.x) / 2, prevX: prev.x, nextX: curr.x });
     }
   }
@@ -1554,8 +1554,8 @@ function drawTimeMarkers(view) {
   ctx.strokeStyle = "#8b949e";
   ctx.beginPath();
   for (const item of pending) {
-    addArrowPath(ctx, item.x - item.width / 2 - 1, item.prevX + 3.5, deltaY - 6);
-    addArrowPath(ctx, item.x + item.width / 2 + 1, item.nextX - 3.5, deltaY - 6);
+    addArrowPath(ctx, item.x - item.width / 2 - 3, item.prevX + 3.5, deltaY - 6);
+    addArrowPath(ctx, item.x + item.width / 2 + 3, item.nextX - 3.5, deltaY - 6);
   }
   ctx.stroke();
   ctx.textBaseline = "bottom";
