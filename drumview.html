@@ -195,7 +195,8 @@ dialog.marker-dialog { width: min(360px, calc(100vw - 20px)); }
   color: #8b949e;
 }
 .learn-btn.active,
-#metronomeBtn.active {
+#metronomeBtn.active,
+#playBtn.active {
   background: #1f6feb;
   border-color: #388bfd;
 }
@@ -217,6 +218,7 @@ dialog.marker-dialog { width: min(360px, calc(100vw - 20px)); }
     <button id="startBtn" type="button">Start MIDI</button>
     <button id="reconnectBtn" type="button" disabled>Reconnect</button>
     <button id="pauseBtn" type="button">Pause</button>
+    <button id="playBtn" type="button" aria-pressed="false" disabled>Play</button>
     <button id="metronomeBtn" type="button" aria-pressed="false">Metronome</button>
     <button id="clearBtn" type="button">Clear</button>
     <button id="saveSessionBtn" type="button">Save session</button>
@@ -275,6 +277,9 @@ const LABEL_MIN_GAP_PX = 8;
 const LABEL_ARROW_GAP_PX = 22;
 const MARKER_COLOR = "#f0883e";
 const MARKER_SELECTED_COLOR = "#f2cc60";
+const PLAYBACK_LOOKAHEAD_MS = 100;
+const PLAYBACK_TICK_MS = 25;
+const PLAYBACK_START_DELAY_MS = 50;
 const BEAT_DASH = [2, 4];
 const MAX_EVENT_AGE_MS = 10 * 60 * 1000;
 const MAX_EVENT_COUNT = 1 << 18;
@@ -294,6 +299,7 @@ const SESSION_FILE_TYPES = [
 const startBtn = document.getElementById("startBtn");
 const reconnectBtn = document.getElementById("reconnectBtn");
 const pauseBtn = document.getElementById("pauseBtn");
+const playBtn = document.getElementById("playBtn");
 const metronomeBtn = document.getElementById("metronomeBtn");
 const clearBtn = document.getElementById("clearBtn");
 const saveSessionBtn = document.getElementById("saveSessionBtn");
@@ -1283,9 +1289,11 @@ function importSessionText(raw, fileName) {
   const markerLast = markerTimes.length ? Math.max(...markerTimes) : 0;
   const lastRel = Math.max(eventLast, markerLast);
   const base = liveNow - lastRel;
+  if (playback.active) playback.stop();
   eventRing.clear();
   for (const ev of session.events) eventRing.push(base + ev.t, ev.note, ev.vel);
   markerSet.load(session.markers, base);
+  playback.updateButton();
   const markerFirst = markerTimes.length ? Math.min(...markerTimes) : 0;
   timeline.loadSession(base + Math.min(0, markerFirst), base + lastRel);
   timeline.setSpan(sessionExtentMs(eventLast, markerFirst, markerLast) / 1000);
@@ -1457,6 +1465,137 @@ class Metronome {
 }
 
 const metronome = new Metronome(metronomeBtn);
+
+function markerRangeByTime(selected) {
+  if (selected.length !== 2) return null;
+  const [a, b] = selected[0].t <= selected[1].t ? selected : [selected[1], selected[0]];
+  return { startT: a.t, endT: b.t };
+}
+
+function scheduleHorizon(events, fromIndex, startT, startPerf, horizonPerf) {
+  let index = fromIndex;
+  while (index < events.length && startPerf + (events[index].t - startT) <= horizonPerf) index++;
+  return index;
+}
+
+class MarkerPlayback {
+  constructor(button) {
+    this.button = button;
+    this.active = false;
+    this.startPerf = 0;
+    this.startT = 0;
+    this.endT = 0;
+    this.timer = null;
+    this.events = [];
+    this.outputs = [];
+    this.index = 0;
+    this.updateButton();
+  }
+
+  get playheadT() {
+    if (!this.active) return null;
+    const elapsed = Math.max(0, performance.now() - this.startPerf);
+    return Math.min(this.endT, this.startT + elapsed);
+  }
+
+  updateButton() {
+    const ready = markerSet.selected.length === 2;
+    this.button.disabled = !this.active && !ready;
+    this.button.textContent = this.active ? "Stop" : "Play";
+    this.button.classList.toggle("active", this.active);
+    this.button.setAttribute("aria-pressed", String(this.active));
+  }
+
+  keepVisible(liveNow, spanMs) {
+    const t = this.playheadT;
+    if (t === null) return;
+    const end = timeline.viewEnd(liveNow, spanMs);
+    const t0 = end - spanMs;
+    if (t >= t0 && t <= end) return;
+    const margin = Math.min(spanMs * 0.1, 1000);
+    timeline.setViewEnd(t < t0 ? t + spanMs - margin : t + margin, liveNow, spanMs);
+  }
+
+  scheduleEvent(ev, duePerf) {
+    for (const output of this.outputs) {
+      try { output.send([0x90 | 9, ev.note, ev.vel], duePerf); } catch (_) {}
+    }
+  }
+
+  tick() {
+    if (!this.active) return;
+    const now = performance.now();
+    const endIndex = scheduleHorizon(this.events, this.index, this.startT, this.startPerf, now + PLAYBACK_LOOKAHEAD_MS);
+    while (this.index < endIndex) {
+      const ev = this.events[this.index++];
+      this.scheduleEvent(ev, this.startPerf + (ev.t - this.startT));
+    }
+    if (now >= this.startPerf + (this.endT - this.startT) + PLAYBACK_LOOKAHEAD_MS) {
+      const count = this.events.length;
+      this.stop(null, false);
+      setStatus("Played " + count + " event(s).");
+    }
+  }
+
+  stop(message, clearOutputs = true) {
+    if (this.timer !== null) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (clearOutputs) {
+      for (const output of this.outputs) {
+        if (typeof output.clear !== "function") continue;
+        try { output.clear(); } catch (_) {}
+      }
+    }
+    this.events = [];
+    this.outputs = [];
+    this.index = 0;
+    this.active = false;
+    this.updateButton();
+    if (message) setStatus(message);
+  }
+
+  async toggle() {
+    if (this.active) {
+      this.stop("Playback stopped.");
+      return;
+    }
+    const range = markerRangeByTime(markerSet.selected);
+    if (!range) return;
+    if (range.endT <= range.startT) {
+      setStatus("Selected markers have no duration.", true);
+      return;
+    }
+    if (!midiAccess) await startMidi();
+    if (!midiAccess) return;
+    const outputs = Array.from(midiAccess.outputs.values()).filter((output) => output.state === "connected");
+    if (!outputs.length) {
+      setStatus("No MIDI output found to play to.", true);
+      return;
+    }
+    for (const output of outputs) {
+      try {
+        if (typeof output.open === "function") await output.open();
+      } catch (_) {}
+    }
+    if (!timeline.paused) togglePause();
+    const events = eventRing.query(range.startT, range.endT);
+    this.events = events;
+    this.outputs = outputs;
+    this.index = 0;
+    this.startPerf = performance.now() + PLAYBACK_START_DELAY_MS;
+    this.startT = range.startT;
+    this.endT = range.endT;
+    this.active = true;
+    this.updateButton();
+    this.timer = setInterval(() => this.tick(), PLAYBACK_TICK_MS);
+    this.tick();
+    setStatus("Playing " + events.length + " event(s)…");
+  }
+}
+
+const playback = new MarkerPlayback(playBtn);
 
 async function requestWakeLock() {
   if (!("wakeLock" in navigator) || document.visibilityState !== "visible") return;
@@ -1707,6 +1846,7 @@ function placeTimeMarker(clientX, clientY, deleteModifier) {
     if (hitIndex >= 0) {
       if (deleteModifier) markerSet.removeAt(hitIndex);
       else markerSet.toggleSelection(markerSet.markers[hitIndex]);
+      playback.updateButton();
       return;
     }
   }
@@ -1808,6 +1948,22 @@ function drawTimeMarkers(view) {
   }
 }
 
+function drawPlayhead(view) {
+  if (!playback.active) return;
+  const { ctx, t0, viewEnd, spanMs, plotLeft, plotRight, plotW, axisH, cssH } = view;
+  const t = playback.playheadT;
+  if (t < t0 || t > viewEnd) return;
+  const x = timeToX(t, t0, spanMs, plotLeft, plotW);
+  if (x < plotLeft || x > plotRight) return;
+  ctx.beginPath();
+  ctx.moveTo(x, axisH);
+  ctx.lineTo(x, cssH);
+  ctx.strokeStyle = "rgba(255,255,255,0.9)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.lineWidth = 1;
+}
+
 function draw() {
   const dpr = Math.min(window.devicePixelRatio || 1, 3);
   const cssW = canvas.clientWidth;
@@ -1824,6 +1980,7 @@ function draw() {
     const liveNow = timeline.now();
     const spanMs = timeline.spanMs();
     if (!timeline.paused) eventRing.evictExpired(liveNow);
+    playback.keepVisible(liveNow, spanMs);
 
     ctx.fillStyle = "#0d1117";
     ctx.fillRect(0, 0, cssW, cssH);
@@ -1870,6 +2027,7 @@ function draw() {
     drawMarkers(frame);
     drawEdge(frame);
     drawTimeMarkers(frame);
+    drawPlayhead(frame);
   }
   requestAnimationFrame(draw);
 }
@@ -1976,6 +2134,9 @@ function selftest() {
   const loadedMarkers = new MarkerSet();
   loadedMarkers.load([{ t: 10, label: "a", selected: false }, { t: 20, label: "b", selected: true }], 100);
   check("marker-load", loadedMarkers.markers[0].t === 110 && loadedMarkers.markers[1].label === "b" && loadedMarkers.isSelected(loadedMarkers.markers[1]) && !loadedMarkers.isSelected(loadedMarkers.markers[0]));
+  const range = markerRangeByTime([{ t: 500 }, { t: 100 }]);
+  check("marker-range", range && range.startT === 100 && range.endT === 500 && markerRangeByTime([{ t: 100 }]) === null);
+  check("playback-horizon", scheduleHorizon([{ t: 100 }, { t: 150 }, { t: 250 }], 0, 0, 1000, 1160) === 2);
   check("hit-interval", hitIntervalText(1000.4, 1234.6) === "0.234" && hitIntervalText(1000, 1235) === "0.235" && hitIntervalText(1000, 1000) === "0.000");
   const arrowPath = [];
   addArrowPath({ moveTo: (x, y) => arrowPath.push([x, y]), lineTo: (x, y) => arrowPath.push([x, y]) }, 5, 10, 20);
@@ -1991,10 +2152,13 @@ function selftest() {
 startBtn.addEventListener("click", () => startMidi());
 reconnectBtn.addEventListener("click", onReconnect);
 pauseBtn.addEventListener("click", togglePause);
+playBtn.addEventListener("click", () => playback.toggle());
 metronomeBtn.addEventListener("click", () => metronome.toggle());
 clearBtn.addEventListener("click", () => {
+  if (playback.active) playback.stop();
   eventRing.clear();
   markerSet.clear();
+  playback.updateButton();
   lastEl.textContent = "";
   timeline.resetOrigin();
 });
@@ -2023,6 +2187,7 @@ settingsDialog.addEventListener("click", (e) => {
 });
 deleteMarkerBtn.addEventListener("click", () => {
   if (markerSet.editingIndex !== null) markerSet.removeAt(markerSet.editingIndex);
+  playback.updateButton();
   markerDialog.close();
 });
 saveMarkerBtn.addEventListener("click", () => {
