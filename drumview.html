@@ -206,7 +206,7 @@ dialog.settings::backdrop { background: rgba(0, 0, 0, 0.55); }
     <button id="settingsBtn" type="button">Settings</button>
     <label class="bpm">BPM <input id="bpmInput" type="number" inputmode="numeric" min="20" max="400" step="1" value="80" aria-label="Tempo in BPM"></label>
     <button id="zoomInBtn" type="button" aria-label="Zoom in time">+</button>
-    <span id="spanLabel">10s</span>
+    <span id="spanLabel">10.000</span>
     <button id="zoomOutBtn" type="button" aria-label="Zoom out time">−</button>
   </div>
 </header>
@@ -236,6 +236,11 @@ const MIN_SPAN = 0.5;
 const MAX_SPAN = 120;
 const EVENT_BAR_WIDTH = 3;
 const CM_PX = 96 / 2.54;
+const AXIS_H = 22;
+const LANE_MAX_PX = CM_PX * 0.75;
+const MARKER_LABEL_DROP_PX = CM_PX * 0.8;
+const MARKER_SNAP_PX = 6;
+const MARKER_CLICK_PX = 4;
 const BEAT_DASH = [2, 4];
 const MAX_EVENT_AGE_MS = 10 * 60 * 1000;
 const MAX_EVENT_COUNT = 1 << 18;
@@ -284,6 +289,8 @@ let midiAccess = null;
 let wakeLock = null;
 let bpm = DEFAULT_BPM;
 let lastFileHandle = null;
+let timeMarkers = [];
+let markerLabelRects = [];
 
 function parseHit(data) {
   if (!data || data.length < 3) return null;
@@ -338,20 +345,21 @@ function parseDrumsFile(raw) {
   return normalizeDrums(data);
 }
 
-function buildSession(ring, drums, tempo) {
+function buildSession(ring, drums, tempo, markers = []) {
   const events = [];
+  const base = ring.count ? ring.timeAt(0) : (markers.length ? Math.min(...markers.map((m) => m.t)) : 0);
   if (ring.count) {
-    const first = ring.timeAt(0);
     for (let i = 0; i < ring.count; i++) {
       const idx = ring.slot(i);
       events.push({
-        t: Math.round(ring.times[idx] - first),
+        t: Math.round(ring.times[idx] - base),
         note: ring.notes[idx],
         vel: ring.vels[idx]
       });
     }
   }
-  return { format: "drumview-session", version: 1, bpm: tempo, drums, events };
+  const markerList = markers.map((m) => ({ t: Math.round((m.t - base) * 1000) / 1000, label: m.label || "" }));
+  return { format: "drumview-session", version: 1, bpm: tempo, drums, events, markers: markerList };
 }
 
 function parseSessionFile(raw) {
@@ -375,15 +383,30 @@ function parseSessionFile(raw) {
   events.sort((a, b) => a.t - b.t);
   const offset = events.length ? events[0].t : 0;
   for (const ev of events) ev.t = Math.max(0, Math.round((ev.t - offset) * 1000) / 1000);
+  const markers = [];
+  if (Array.isArray(data.markers)) {
+    for (const raw of data.markers) {
+      const isObject = raw && typeof raw === "object";
+      const t = Number(isObject ? raw.t : raw);
+      if (!Number.isFinite(t)) continue;
+      const label = isObject && typeof raw.label === "string" ? raw.label : "";
+      markers.push({ t: Math.round((t - offset) * 1000) / 1000, label });
+    }
+  }
   return {
     bpm: Number.isFinite(data.bpm) ? clampBpm(data.bpm) : DEFAULT_BPM,
     drums: Array.isArray(data.drums) ? normalizeDrums(data.drums) : defaultDrums(),
-    events
+    events,
+    markers
   };
 }
 
 function timeToX(t, t0, spanMs, left, width) {
   return left + ((t - t0) / spanMs) * width;
+}
+
+function formatSeconds(ms) {
+  return (ms / 1000).toFixed(3);
 }
 
 class EventRing {
@@ -598,11 +621,27 @@ function setStatus(text, isError) {
   statusEl.classList.toggle("err", !!isError);
 }
 
+function laneFontSize(laneH) {
+  return Math.max(8, Math.min(12, laneH * 0.72));
+}
+
+function laneHeightFor(cssH, count) {
+  if (!count) return LANE_MAX_PX;
+  return Math.min(LANE_MAX_PX, Math.max(1, cssH - AXIS_H) / count);
+}
+
 function plotGeometry(cssW) {
-  const labelW = Math.max(72, Math.min(150, cssW * 0.16));
+  const visible = roster ? roster.lanes().visible : [];
+  const laneH = laneHeightFor(canvas.clientHeight || 0, visible.length);
+  const previousFont = ctx.font;
+  ctx.font = laneFontSize(laneH) + "px system-ui, sans-serif";
+  let maxName = 0;
+  for (const drum of visible) maxName = Math.max(maxName, ctx.measureText(drum.name || "drum").width);
+  ctx.font = previousFont;
+  const labelW = Math.max(24, Math.min(cssW * 0.5, maxName + 14));
   const plotLeft = labelW;
   const plotRight = cssW - 10;
-  return { labelW, plotLeft, plotRight, plotW: Math.max(20, plotRight - plotLeft) };
+  return { labelW, plotLeft, plotRight, plotW: Math.max(20, plotRight - plotLeft), laneH };
 }
 
 function clampSpan(sec) {
@@ -610,7 +649,7 @@ function clampSpan(sec) {
 }
 
 function updateSpanLabel(spanSec) {
-  spanLabel.textContent = (spanSec >= 10 ? spanSec.toFixed(0) : spanSec.toFixed(1)) + "s";
+  spanLabel.textContent = formatSeconds(spanSec * 1000);
 }
 
 function zoomedEnd(end, spanMs, ratio, newSpanMs) {
@@ -1098,11 +1137,16 @@ function importSessionText(raw, fileName) {
   const previousSelectedId = roster.selectedId;
   roster = new DrumRoster(session.drums, session.drums.some((drum) => drum.id === previousSelectedId) ? previousSelectedId : null);
   const liveNow = timeline.now();
-  const lastRel = session.events.length ? session.events[session.events.length - 1].t : 0;
+  const eventLast = session.events.length ? session.events[session.events.length - 1].t : 0;
+  const markerTimes = session.markers.map((m) => m.t);
+  const markerLast = markerTimes.length ? Math.max(...markerTimes) : 0;
+  const lastRel = Math.max(eventLast, markerLast);
   const base = liveNow - lastRel;
   eventRing.clear();
   for (const ev of session.events) eventRing.push(base + ev.t, ev.note, ev.vel);
-  timeline.loadSession(base, base + lastRel);
+  timeMarkers = session.markers.map((m) => ({ t: base + m.t, label: m.label }));
+  const markerFirst = markerTimes.length ? Math.min(...markerTimes) : 0;
+  timeline.loadSession(base + Math.min(0, markerFirst), base + lastRel);
   saveSettings();
   renderDrumList();
   updateLearnStatus();
@@ -1118,7 +1162,7 @@ function sessionFileName() {
 }
 
 async function saveSession() {
-  const data = buildSession(eventRing, roster.drums, bpm);
+  const data = buildSession(eventRing, roster.drums, bpm, timeMarkers);
   const savedName = await saveTextFile(sessionFileName(), JSON.stringify(data, null, 2), SESSION_FILE_TYPES);
   if (savedName) lastEl.textContent = "Saved session to " + savedName;
 }
@@ -1262,7 +1306,7 @@ function drawBeatGrid(view) {
 function drawMeasureGrid(view) {
   const { ctx, origin, t0, viewEnd, spanMs, plotLeft, plotW, axisH, cssH, cssW, measureLength } = view;
   ctx.strokeStyle = "#21262d";
-  ctx.font = "11px system-ui, sans-serif";
+  ctx.font = "12px system-ui, sans-serif";
   ctx.textAlign = "center";
   const mStep = measureStep(spanMs, measureLength);
   const firstMeasure = Math.max(0, Math.ceil((t0 - origin) / measureLength / mStep) * mStep);
@@ -1282,8 +1326,8 @@ function drawMeasureGrid(view) {
 
 function drawLanes(view) {
   const { ctx, visibleDrums, laneH, axisH, cssW, labelW, plotLeft, plotW } = view;
-  ctx.font = Math.max(7, Math.min(11, laneH * 0.72)) + "px system-ui, sans-serif";
-  ctx.textAlign = "right";
+  ctx.font = laneFontSize(laneH) + "px system-ui, sans-serif";
+  ctx.textAlign = "left";
   for (let i = 0; i < visibleDrums.length; i++) {
     const drum = visibleDrums[i];
     const top = axisH + i * laneH;
@@ -1298,7 +1342,7 @@ function drawLanes(view) {
     ctx.stroke();
     ctx.fillStyle = "#c9d1d9";
     const label = fitText(ctx, drum.name || "drum", labelW - 12);
-    ctx.fillText(label, plotLeft - 8, top + laneH / 2);
+    ctx.fillText(label, 6, top + laneH / 2);
   }
 }
 
@@ -1309,7 +1353,7 @@ function drawMarkers(view) {
   const end = eventRing.upperBound(viewEnd);
   if (start >= end) return;
   const { times, notes, vels, head, capacity } = eventRing;
-  const intervalFont = Math.max(7, Math.min(11, laneH * 0.72));
+  const intervalFont = laneFontSize(laneH);
   const prevTime = new Float64Array(visibleDrums.length);
   const hasPrev = new Uint8Array(visibleDrums.length);
   const labels = [];
@@ -1369,7 +1413,7 @@ function addArrowPath(ctx, fromX, toX, y) {
 }
 
 function hitIntervalText(prevT, t) {
-  return String(Math.round(t - prevT));
+  return formatSeconds(t - prevT);
 }
 
 function drawEdge(view) {
@@ -1379,6 +1423,144 @@ function drawEdge(view) {
   ctx.lineTo(plotRight, cssH);
   ctx.strokeStyle = timeline.pinnedEnd === null ? "rgba(88,166,255,0.35)" : "rgba(210,153,34,0.5)";
   ctx.stroke();
+}
+
+function nearestNoteTime(events, clickX, fallbackT, t0, spanMs, plotLeft, plotW, byNote, lane) {
+  let bestT = null;
+  let bestDist = Infinity;
+  for (const ev of events) {
+    if (byNote.get(ev.note) !== lane) continue;
+    const dist = Math.abs(timeToX(ev.t, t0, spanMs, plotLeft, plotW) - clickX);
+    if (dist <= MARKER_SNAP_PX && dist < bestDist) {
+      bestDist = dist;
+      bestT = ev.t;
+    }
+  }
+  return bestT === null ? fallbackT : bestT;
+}
+
+function nearestMarkerIndex(markers, clickX, t0, spanMs, plotLeft, plotW, maxPx) {
+  let bestIndex = -1;
+  let bestDist = maxPx + 1;
+  for (let i = 0; i < markers.length; i++) {
+    const dist = Math.abs(timeToX(markers[i].t, t0, spanMs, plotLeft, plotW) - clickX);
+    if (dist <= maxPx && dist < bestDist) {
+      bestDist = dist;
+      bestIndex = i;
+    }
+  }
+  return bestIndex;
+}
+
+function placeTimeMarker(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const x = clientX - rect.left;
+  const y = clientY - rect.top;
+  const cssW = canvas.clientWidth;
+  const geo = plotGeometry(cssW);
+  if (x < geo.plotLeft || x > geo.plotRight || y < AXIS_H) return;
+  for (const rect of markerLabelRects) {
+    if (x < rect.x || x > rect.x + rect.w || y < rect.y || y > rect.y + rect.h) continue;
+    const marker = timeMarkers[rect.index];
+    if (!marker) continue;
+    const next = window.prompt("Marker label", marker.label || formatMarkerLabel(marker.t, timeline.origin));
+    if (next !== null) marker.label = next.trim();
+    return;
+  }
+  timeline.ensureOrigin();
+  const spanMs = timeline.spanMs();
+  const liveNow = timeline.now();
+  const viewEnd = timeline.viewEnd(liveNow, spanMs);
+  const t0 = viewEnd - spanMs;
+  const deleteIndex = nearestMarkerIndex(timeMarkers, x, t0, spanMs, geo.plotLeft, geo.plotW, MARKER_CLICK_PX);
+  if (deleteIndex >= 0) {
+    timeMarkers.splice(deleteIndex, 1);
+    return;
+  }
+  const t = t0 + ((x - geo.plotLeft) / geo.plotW) * spanMs;
+  const lanes = roster.lanes();
+  const clickLane = Math.floor((y - AXIS_H) / geo.laneH);
+  const lane = clickLane >= 0 && clickLane < lanes.visible.length ? clickLane : -1;
+  let snapped = t;
+  if (lane >= 0) {
+    const snapMs = MARKER_SNAP_PX * spanMs / geo.plotW;
+    snapped = nearestNoteTime(
+      eventRing.query(t - snapMs, t + snapMs),
+      x, t, t0, spanMs, geo.plotLeft, geo.plotW, lanes.byNote, lane
+    );
+  }
+  timeMarkers.push({ t: snapped, label: "" });
+}
+
+function formatMarkerLabel(t, origin) {
+  return formatSeconds(t - (origin === null ? t : origin));
+}
+
+function markerIntervalText(a, b) {
+  return formatSeconds(b - a);
+}
+
+function drawTimeMarkers(view) {
+  markerLabelRects = [];
+  if (!timeMarkers.length) return;
+  const { ctx, cssW, cssH, t0, viewEnd, spanMs, plotLeft, plotRight, plotW, axisH, laneH, visibleDrums } = view;
+  const origin = timeline.origin;
+  const labelY = axisH + visibleDrums.length * laneH + MARKER_LABEL_DROP_PX;
+  const lineEnd = Math.min(cssH, labelY + 20);
+  const visible = [];
+  for (let i = 0; i < timeMarkers.length; i++) {
+    const marker = timeMarkers[i];
+    if (marker.t < t0 || marker.t > viewEnd) continue;
+    const x = timeToX(marker.t, t0, spanMs, plotLeft, plotW);
+    if (x < plotLeft || x > plotRight) continue;
+    visible.push({ x, t: marker.t, source: marker, index: i });
+  }
+  if (!visible.length) return;
+  ctx.strokeStyle = "#f0883e";
+  ctx.beginPath();
+  for (const marker of visible) {
+    ctx.moveTo(marker.x, axisH);
+    ctx.lineTo(marker.x, lineEnd);
+  }
+  ctx.stroke();
+  if (labelY > cssH) return;
+  visible.sort((a, b) => a.t - b.t);
+  ctx.font = "11px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const marker of visible) {
+    marker.text = marker.source.label || formatMarkerLabel(marker.t, origin);
+    marker.width = ctx.measureText(marker.text).width;
+    marker.labelX = Math.max(marker.width / 2 + 2, Math.min(cssW - marker.width / 2 - 2, marker.x));
+    ctx.fillStyle = "#0d1117";
+    ctx.fillRect(marker.labelX - marker.width / 2 - 2, labelY - 7, marker.width + 4, 14);
+    ctx.fillStyle = "#f0883e";
+    ctx.fillText(marker.text, marker.labelX, labelY);
+    markerLabelRects.push({ x: marker.labelX - marker.width / 2 - 2, y: labelY - 7, w: marker.width + 4, h: 14, index: marker.index });
+  }
+  const deltaY = labelY + 20;
+  if (deltaY > cssH) return;
+  const pending = [];
+  for (let i = 1; i < visible.length; i++) {
+    const prev = visible[i - 1];
+    const curr = visible[i];
+    const text = markerIntervalText(prev.t, curr.t);
+    const width = ctx.measureText(text).width;
+    if (curr.x - prev.x >= width + 18) {
+      pending.push({ text, width, x: (prev.x + curr.x) / 2, prevX: prev.x, nextX: curr.x });
+    }
+  }
+  if (!pending.length) return;
+  ctx.strokeStyle = "#8b949e";
+  ctx.beginPath();
+  for (const item of pending) {
+    addArrowPath(ctx, item.x - item.width / 2 - 1, item.prevX + 3.5, deltaY - 6);
+    addArrowPath(ctx, item.x + item.width / 2 + 1, item.nextX - 3.5, deltaY - 6);
+  }
+  ctx.stroke();
+  ctx.textBaseline = "bottom";
+  ctx.fillStyle = "#8b949e";
+  for (const item of pending) ctx.fillText(item.text, item.x, deltaY);
 }
 
 function draw() {
@@ -1407,7 +1589,7 @@ function draw() {
     const visibleDrums = lanes.visible;
     if (!visibleDrums.length) {
       ctx.fillStyle = "#8b949e";
-      ctx.font = "14px system-ui, sans-serif";
+      ctx.font = "15px system-ui, sans-serif";
       ctx.textAlign = "center";
       let message = "Tap Start MIDI, then play a pad";
       if (midiAccess && !roster.drums.length) message = "Add drums in Settings";
@@ -1422,8 +1604,8 @@ function draw() {
     frame.ctx = ctx;
     frame.cssW = cssW;
     frame.cssH = cssH;
-    frame.axisH = 22;
-    frame.laneH = Math.min(CM_PX, Math.max(1, cssH - 22) / visibleDrums.length);
+    frame.axisH = AXIS_H;
+    frame.laneH = geo.laneH;
     frame.labelW = geo.labelW;
     frame.plotLeft = geo.plotLeft;
     frame.plotRight = geo.plotRight;
@@ -1442,6 +1624,7 @@ function draw() {
     drawLanes(frame);
     drawMarkers(frame);
     drawEdge(frame);
+    drawTimeMarkers(frame);
   }
   requestAnimationFrame(draw);
 }
@@ -1471,10 +1654,13 @@ function selftest() {
   const testSessionRing = new EventRing(8, MAX_EVENT_AGE_MS);
   testSessionRing.push(5000.4, 36, 100);
   testSessionRing.push(5750.7, 38, 90);
-  const testSession = buildSession(testSessionRing, defaultDrums(), 80);
-  check("session-build", testSession.bpm === 80 && testSession.events.length === 2 && testSession.events[0].t === 0 && testSession.events[1].t === 750);
+  const markerBase = testSessionRing.timeAt(0);
+  const testSession = buildSession(testSessionRing, defaultDrums(), 80, [{ t: markerBase + 500, label: "" }, { t: markerBase + 1250, label: "chorus" }]);
+  check("session-build", testSession.bpm === 80 && testSession.events.length === 2 && testSession.events[0].t === 0 && testSession.events[1].t === 750 && testSession.markers.length === 2 && testSession.markers[0].t === 500 && testSession.markers[1].t === 1250 && testSession.markers[1].label === "chorus");
   const parsedSession = parseSessionFile(JSON.stringify({ bpm: 90, drums: [{ id: 1, name: "snare", note: 38, enabled: true }], events: [{ t: 1000, note: 38, vel: 100 }, { t: 1500, note: 36, vel: 80 }] }));
-  check("session-parse", parsedSession && parsedSession.bpm === 90 && parsedSession.drums.length === 1 && parsedSession.events.length === 2 && parsedSession.events[0].t === 0 && parsedSession.events[1].t === 500);
+  check("session-parse", parsedSession && parsedSession.bpm === 90 && parsedSession.drums.length === 1 && parsedSession.events.length === 2 && parsedSession.events[0].t === 0 && parsedSession.events[1].t === 500 && parsedSession.markers.length === 0);
+  const parsedMarkerSession = parseSessionFile(JSON.stringify({ events: [{ t: 1000, note: 38, vel: 100 }], markers: [750, { t: 1750, label: "verse" }] }));
+  check("session-markers-parse", parsedMarkerSession && parsedMarkerSession.markers.length === 2 && parsedMarkerSession.markers[0].t === -250 && parsedMarkerSession.markers[0].label === "" && parsedMarkerSession.markers[1].t === 750 && parsedMarkerSession.markers[1].label === "verse");
   check("session-invalid", parseSessionFile("{}") === null && parseSessionFile("bad") === null);
   const testRing = new EventRing(8, MAX_EVENT_AGE_MS);
   testRing.push(1000, 36, 100);
@@ -1505,9 +1691,16 @@ function selftest() {
   const largeMarker = markerMetrics(100);
   const smallMarker = markerMetrics(20);
   check("marker-height", largeMarker.maxHeight === CM_PX && Math.abs(smallMarker.maxHeight - 14.4) < 1e-9);
+  check("lane-height", laneHeightFor(500, 3) === LANE_MAX_PX && laneHeightFor(122, 4) === 25);
   check("bpm-clamp", clampBpm(0) === MIN_BPM && clampBpm(9999) === MAX_BPM && clampBpm(80) === 80);
   check("time-x", timeToX(11000, 10000, 10000, 100, 1000) === 200 && timeToX(20000, 10000, 10000, 100, 1000) === 1100);
-  check("hit-interval", hitIntervalText(1000.4, 1234.6) === "234" && hitIntervalText(1000, 1000) === "0");
+  const snapMap = new Map([[36, 0], [38, 1]]);
+  const snapEvents = [{ t: 11000, note: 36 }, { t: 12000, note: 38 }];
+  check("marker-snap", nearestNoteTime(snapEvents, 203, 11030, 10000, 10000, 100, 1000, snapMap, 0) === 11000 && nearestNoteTime(snapEvents, 203, 11030, 10000, 10000, 100, 1000, snapMap, 1) === 11030 && nearestNoteTime(snapEvents, 206, 11060, 10000, 10000, 100, 1000, snapMap, 0) === 11000 && nearestNoteTime(snapEvents, 207, 11070, 10000, 10000, 100, 1000, snapMap, 0) === 11070 && nearestNoteTime(snapEvents, 304, 12040, 10000, 10000, 100, 1000, snapMap, 0) === 12040 && nearestNoteTime(snapEvents, 304, 12040, 10000, 10000, 100, 1000, snapMap, 1) === 12000);
+  check("marker-label", formatMarkerLabel(5000, 1000) === "4.000" && formatMarkerLabel(5000, null) === "0.000");
+  check("marker-delete", nearestMarkerIndex([{ t: 10000 }, { t: 12000 }], 303, 10000, 10000, 100, 1000, MARKER_CLICK_PX) === 1 && nearestMarkerIndex([{ t: 10000 }, { t: 12000 }], 305, 10000, 10000, 100, 1000, MARKER_CLICK_PX) === -1);
+  check("marker-interval", markerIntervalText(10000, 11250) === "1.250");
+  check("hit-interval", hitIntervalText(1000.4, 1234.6) === "0.234" && hitIntervalText(1000, 1235) === "0.235" && hitIntervalText(1000, 1000) === "0.000");
   const arrowPath = [];
   addArrowPath({ moveTo: (x, y) => arrowPath.push([x, y]), lineTo: (x, y) => arrowPath.push([x, y]) }, 5, 10, 20);
   check("arrow-path", arrowPath.length === 5 && arrowPath[1][0] === 10 && arrowPath[2][1] === 18 && arrowPath[4][1] === 22);
@@ -1524,6 +1717,7 @@ reconnectBtn.addEventListener("click", onReconnect);
 pauseBtn.addEventListener("click", togglePause);
 clearBtn.addEventListener("click", () => {
   eventRing.clear();
+  timeMarkers = [];
   lastEl.textContent = "";
   timeline.resetOrigin();
 });
@@ -1599,18 +1793,24 @@ canvas.addEventListener("wheel", (e) => {
 let canvasDrag = null;
 canvas.addEventListener("pointerdown", (e) => {
   if (e.pointerType === "mouse" && e.button !== 0) return;
-  canvasDrag = { id: e.pointerId, x: e.clientX };
+  canvasDrag = { id: e.pointerId, x: e.clientX, startX: e.clientX, startY: e.clientY, moved: false };
   canvas.setPointerCapture(e.pointerId);
 });
 canvas.addEventListener("pointermove", (e) => {
   if (!canvasDrag || canvasDrag.id !== e.pointerId) return;
+  if (Math.abs(e.clientX - canvasDrag.startX) > 4 || Math.abs(e.clientY - canvasDrag.startY) > 4) canvasDrag.moved = true;
   const dx = e.clientX - canvasDrag.x;
   if (!dx) return;
   canvasDrag.x = e.clientX;
   timeline.panByPixels(-dx);
 });
 function endDrag(e) {
-  if (canvasDrag && canvasDrag.id === e.pointerId) canvasDrag = null;
+  if (!canvasDrag || canvasDrag.id !== e.pointerId) return;
+  const drag = canvasDrag;
+  canvasDrag = null;
+  if (e.type === "pointerup" && e.pointerType === "mouse" && !drag.moved) {
+    placeTimeMarker(e.clientX, e.clientY);
+  }
 }
 canvas.addEventListener("pointerup", endDrag);
 canvas.addEventListener("pointercancel", endDrag);
