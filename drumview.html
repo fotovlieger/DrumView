@@ -812,6 +812,28 @@ class Timeline {
 
 const timeline = new Timeline();
 
+function dataExtentTimes(ring, markers) {
+  let first = Infinity;
+  let last = -Infinity;
+  if (ring.count) {
+    first = Math.min(first, ring.timeAt(0));
+    last = Math.max(last, ring.timeAt(ring.count - 1));
+  }
+  for (const marker of markers) {
+    first = Math.min(first, marker.t);
+    last = Math.max(last, marker.t);
+  }
+  return first <= last ? { first, last } : null;
+}
+
+function zoomToExtent() {
+  const extent = dataExtentTimes(eventRing, timeMarkers);
+  if (!extent) return;
+  timeline.setSpan((extent.last - extent.first) / 1000);
+  const spanMs = timeline.spanMs();
+  timeline.setViewEnd(extent.last, timeline.now(), spanMs);
+}
+
 function wheelPixels(value, mode) {
   if (mode === 1) return value * 25;
   if (mode === 2) return value * window.innerWidth;
@@ -1789,6 +1811,11 @@ function selftest() {
   testRing.clear();
   for (let i = 0; i <= 10; i++) testRing.push(i, 36, 50);
   check("ring-wrap", testRing.count === 8 && testRing.timeAt(0) === 3 && testRing.timeAt(testRing.count - 1) === 10 && testRing.lowerBound(3) === 0);
+  const extentRing = new EventRing(8, MAX_EVENT_AGE_MS);
+  extentRing.push(1000, 36, 100);
+  extentRing.push(2500, 38, 90);
+  const extent = dataExtentTimes(extentRing, [{ t: 500 }, { t: 3000 }]);
+  check("extent", extent && extent.first === 500 && extent.last === 3000 && dataExtentTimes(new EventRing(4, 1000), []) === null);
   const testRoster = new DrumRoster(defaultDrums(), 1);
   testRoster.add();
   check("roster-add", testRoster.drums.map((d) => d.id).join(",") === "1,4,2,3" && testRoster.selectedId === 4);
@@ -1940,6 +1967,14 @@ function endDrag(e) {
 }
 canvas.addEventListener("pointerup", endDrag);
 canvas.addEventListener("pointercancel", endDrag);
+document.addEventListener("keydown", (e) => {
+  if (e.code !== "Space" || e.repeat) return;
+  const target = e.target;
+  if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) return;
+  if (settingsDialog.open) return;
+  e.preventDefault();
+  zoomToExtent();
+});
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && midiAccess && !wakeLock) requestWakeLock();
 });
