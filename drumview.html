@@ -152,33 +152,43 @@ dialog.marker-dialog { width: min(360px, calc(100vw - 20px)); }
   margin: 0 auto 0 0;
   font-size: 15px;
 }
+#settingsDialog .settings-head {
+  gap: 4px;
+  padding: 4px 8px;
+}
+#settingsDialog .settings-head h2 { font-size: 14px; }
+#settingsDialog .settings-head button {
+  min-height: 28px;
+  padding: 2px 7px;
+  font-size: 13px;
+}
 .drum-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  max-height: calc(100dvh - 160px);
-  padding: 6px 10px;
+  gap: 0;
+  max-height: calc(100dvh - 100px);
+  padding: 4px 8px;
   overflow: auto;
 }
 .drum-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 6px;
-  padding: 1px 4px;
+  gap: 2px 4px;
+  padding: 1px 2px;
   border-radius: 6px;
 }
 .drum-row input[type="checkbox"] {
   flex: none;
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   accent-color: #58a6ff;
 }
 .drum-name {
   flex: 1 1 120px;
   min-width: 80px;
-  min-height: 40px;
-  padding: 6px 8px;
+  min-height: 30px;
+  padding: 3px 6px;
   border: 1px solid #30363d;
   border-radius: 6px;
   background: #0d1117;
@@ -187,12 +197,47 @@ dialog.marker-dialog { width: min(360px, calc(100vw - 20px)); }
   -webkit-user-select: text;
   user-select: text;
 }
+.drum-row .learn-btn,
+.drum-row .delete-btn {
+  min-height: 28px;
+  padding: 2px 7px;
+  font-size: 13px;
+}
 .drum-note {
   min-width: 62px;
   text-align: right;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: #8b949e;
+}
+.drum-vol {
+  flex: 1 1 120px;
+  min-width: 100px;
+  height: 22px;
+  accent-color: #58a6ff;
+}
+.drum-vol-value {
+  flex: none;
+  min-width: 42px;
+  text-align: right;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #8b949e;
+}
+.drum-vol[hidden],
+.drum-vol-value[hidden] { display: none; }
+.replay-cor {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: #c9d1d9;
+  white-space: nowrap;
+}
+.replay-cor input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: #58a6ff;
 }
 .learn-btn.active,
 #metronomeBtn.active,
@@ -246,6 +291,10 @@ dialog.marker-dialog { width: min(360px, calc(100vw - 20px)); }
     <button id="addDrumBtn" type="button">+ Add drum</button>
     <button id="exportDrumsBtn" type="button">Export</button>
     <button id="importDrumsBtn" type="button">Import</button>
+    <label class="replay-cor">
+      <input id="replayCorrectionInput" type="checkbox" checked>
+      Replay cor
+    </label>
     <button id="closeSettingsBtn" type="button">Done</button>
   </div>
   <div id="drumList" class="drum-list"></div>
@@ -270,7 +319,7 @@ const EVENT_BAR_WIDTH = 3;
 const CM_PX = 96 / 2.54;
 const AXIS_H = 22;
 const LANE_MAX_PX = CM_PX * 0.75;
-const MARKER_LABEL_DROP_PX = CM_PX * 0.8;
+const MARKER_LABEL_DROP_PX = CM_PX * 1.2;
 const MARKER_SNAP_PX = 6;
 const MARKER_CLICK_PX = 4;
 const LABEL_MIN_GAP_PX = 8;
@@ -321,6 +370,7 @@ const exportDrumsBtn = document.getElementById("exportDrumsBtn");
 const importDrumsBtn = document.getElementById("importDrumsBtn");
 const importDrumsInput = document.getElementById("importDrumsInput");
 const closeSettingsBtn = document.getElementById("closeSettingsBtn");
+const replayCorrectionInput = document.getElementById("replayCorrectionInput");
 const bpmInput = document.getElementById("bpmInput");
 const zoomInBtn = document.getElementById("zoomInBtn");
 const zoomOutBtn = document.getElementById("zoomOutBtn");
@@ -336,6 +386,7 @@ let midiAccess = null;
 let wakeLock = null;
 let bpm = DEFAULT_BPM;
 let timeUnit = "seconds";
+let replayCorrection = true;
 let lastFileHandle = null;
 
 function parseHit(data) {
@@ -354,10 +405,15 @@ function normalizeTime(raw, now) {
 
 function defaultDrums() {
   return [
-    { id: 1, name: "snare", note: 38, enabled: true },
-    { id: 2, name: "closed hh", note: 42, enabled: true },
-    { id: 3, name: "kick", note: 36, enabled: true }
+    { id: 1, name: "snare", note: 38, enabled: true, volume: 100 },
+    { id: 2, name: "closed hh", note: 42, enabled: true, volume: 100 },
+    { id: 3, name: "kick", note: 36, enabled: true, volume: 100 }
   ];
+}
+
+function normalizeVolume(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.max(0, Math.min(200, Math.round(number))) : 100;
 }
 
 function normalizeDrums(list) {
@@ -374,10 +430,16 @@ function normalizeDrums(list) {
       id,
       name: typeof raw.name === "string" ? raw.name : "drum",
       note,
-      enabled: raw.enabled !== false
+      enabled: raw.enabled !== false,
+      volume: normalizeVolume(raw.volume)
     });
   }
   return result;
+}
+
+function scaledVelocity(vel, volumePercent) {
+  if (volumePercent <= 0) return 0;
+  return Math.max(1, Math.min(127, Math.round(vel * volumePercent / 100)));
 }
 
 function parseJson(raw) {
@@ -594,6 +656,7 @@ function parseSettings(raw) {
     bpm: Number.isFinite(data.bpm) ? clampBpm(data.bpm) : DEFAULT_BPM,
     drums,
     selectedDrumId: Number.isInteger(data.selectedDrumId) && drums.some((d) => d.id === data.selectedDrumId) ? data.selectedDrumId : null,
+    replayCorrection: data.replayCorrection !== false,
     savedAt: Number.isFinite(data.savedAt) ? data.savedAt : 0
   };
 }
@@ -618,8 +681,8 @@ const SettingsStore = {
     for (const candidate of candidates) {
       if (candidate && (!best || candidate.savedAt > best.savedAt)) best = candidate;
     }
-    if (best) return { bpm: best.bpm, drums: best.drums, selectedDrumId: best.selectedDrumId };
-    return { bpm: DEFAULT_BPM, drums: defaultDrums(), selectedDrumId: null };
+    if (best) return { bpm: best.bpm, drums: best.drums, selectedDrumId: best.selectedDrumId, replayCorrection: best.replayCorrection };
+    return { bpm: DEFAULT_BPM, drums: defaultDrums(), selectedDrumId: null, replayCorrection: true };
   },
 
   save(state) {
@@ -636,8 +699,36 @@ const SettingsStore = {
   }
 };
 
+let settingsSaveTimer = null;
+
 function saveSettings() {
-  SettingsStore.save({ bpm, drums: roster.drums, selectedDrumId: roster.selectedId });
+  if (settingsSaveTimer !== null) {
+    clearTimeout(settingsSaveTimer);
+    settingsSaveTimer = null;
+  }
+  SettingsStore.save({ bpm, drums: roster.drums, selectedDrumId: roster.selectedId, replayCorrection });
+}
+
+function saveSettingsSoon() {
+  if (settingsSaveTimer !== null) clearTimeout(settingsSaveTimer);
+  settingsSaveTimer = setTimeout(saveSettings, 150);
+}
+
+function snapshotDrumVolumes() {
+  const byId = new Map();
+  const byNote = new Map();
+  for (const drum of roster.drums) {
+    byId.set(drum.id, drum.volume);
+    if (drum.note !== null) byNote.set(drum.note, drum.volume);
+  }
+  return { byId, byNote };
+}
+
+function applyLocalVolumes(drums, previous) {
+  for (const drum of drums) {
+    if (previous.byId.has(drum.id)) drum.volume = previous.byId.get(drum.id);
+    else if (drum.note !== null && previous.byNote.has(drum.note)) drum.volume = previous.byNote.get(drum.note);
+  }
 }
 
 function setBpm(value, persist) {
@@ -989,7 +1080,7 @@ class DrumRoster {
 
   add() {
     const id = this.nextId++;
-    const drum = { id, name: "drum " + (this.drums.length + 1), note: null, enabled: true };
+    const drum = { id, name: "drum " + (this.drums.length + 1), note: null, enabled: true, volume: 100 };
     const selectedIndex = this.selectedIndex();
     if (selectedIndex >= 0) this.drums.splice(selectedIndex + 1, 0, drum);
     else this.drums.push(drum);
@@ -1114,6 +1205,32 @@ function renderDrumList() {
     note.className = "drum-note";
     note.textContent = drum.note === null ? "No note" : "Note " + drum.note;
 
+    const volume = document.createElement("input");
+    volume.type = "range";
+    volume.className = "drum-vol";
+    volume.min = "0";
+    volume.max = "200";
+    volume.step = "5";
+    volume.value = String(drum.volume);
+    volume.title = "Replay volume correction";
+    volume.hidden = !replayCorrection;
+    volume.setAttribute("aria-label", "Replay volume percent for " + (drum.name || "drum"));
+    const volumeValue = document.createElement("span");
+    volumeValue.className = "drum-vol-value";
+    volumeValue.textContent = drum.volume + "%";
+    volumeValue.hidden = !replayCorrection;
+    volume.addEventListener("input", () => {
+      drum.volume = normalizeVolume(volume.value);
+      volumeValue.textContent = drum.volume + "%";
+      saveSettingsSoon();
+    });
+    volume.addEventListener("change", () => {
+      drum.volume = normalizeVolume(volume.value);
+      volume.value = String(drum.volume);
+      volumeValue.textContent = drum.volume + "%";
+      saveSettings();
+    });
+
     const learn = document.createElement("button");
     learn.type = "button";
     learn.className = "learn-btn" + (roster.learnId === drum.id ? " active" : "");
@@ -1131,7 +1248,7 @@ function renderDrumList() {
       renderDrumList();
     });
 
-    row.append(enabled, name, note, learn, remove);
+    row.append(enabled, name, note, volume, volumeValue, learn, remove);
     drumListEl.append(row);
   }
   updateMoveButtons();
@@ -1282,7 +1399,9 @@ function importSessionText(raw, fileName) {
   if (!timeline.paused) pauseBtn.textContent = timeline.togglePause() ? "Resume" : "Pause";
   setBpm(session.bpm, false);
   const previousSelectedId = roster.selectedId;
+  const previousVolumes = snapshotDrumVolumes();
   roster = new DrumRoster(session.drums, session.drums.some((drum) => drum.id === previousSelectedId) ? previousSelectedId : null);
+  applyLocalVolumes(roster.drums, previousVolumes);
   const liveNow = timeline.now();
   const eventLast = session.events.length ? session.events[session.events.length - 1].t : 0;
   const markerTimes = session.markers.map((m) => m.t);
@@ -1329,7 +1448,9 @@ function importDrumsText(raw, fileName) {
     return false;
   }
   const previousSelectedId = roster.selectedId;
+  const previousVolumes = snapshotDrumVolumes();
   roster = new DrumRoster(imported, imported.some((drum) => drum.id === previousSelectedId) ? previousSelectedId : null);
+  applyLocalVolumes(roster.drums, previousVolumes);
   saveSettings();
   renderDrumList();
   updateLearnStatus();
@@ -1489,6 +1610,7 @@ class MarkerPlayback {
     this.events = [];
     this.outputs = [];
     this.index = 0;
+    this.volumeByNote = new Map();
     this.updateButton();
   }
 
@@ -1517,8 +1639,12 @@ class MarkerPlayback {
   }
 
   scheduleEvent(ev, duePerf) {
+    const volume = replayCorrection ? this.volumeByNote.get(ev.note) : 100;
+    const vel = scaledVelocity(ev.vel, volume === undefined ? 100 : volume);
+    if (vel <= 0) return;
+    const data = [0x90 | 9, ev.note, vel];
     for (const output of this.outputs) {
-      try { output.send([0x90 | 9, ev.note, ev.vel], duePerf); } catch (_) {}
+      try { output.send(data, duePerf); } catch (_) {}
     }
   }
 
@@ -1551,6 +1677,7 @@ class MarkerPlayback {
     this.events = [];
     this.outputs = [];
     this.index = 0;
+    this.volumeByNote = new Map();
     this.active = false;
     this.updateButton();
     if (message) setStatus(message);
@@ -1581,6 +1708,13 @@ class MarkerPlayback {
     }
     if (!timeline.paused) togglePause();
     const events = eventRing.query(range.startT, range.endT);
+    const noteDrums = new Map();
+    for (const drum of roster.drums) {
+      if (drum.note === null) continue;
+      const existing = noteDrums.get(drum.note);
+      if (!existing || (!existing.enabled && drum.enabled)) noteDrums.set(drum.note, drum);
+    }
+    this.volumeByNote = new Map(Array.from(noteDrums, ([note, drum]) => [note, drum.volume]));
     this.events = events;
     this.outputs = outputs;
     this.index = 0;
@@ -2050,6 +2184,10 @@ function selftest() {
   const parsedDrums = normalizeDrums([{ id: 5, name: "kick", note: 36, enabled: false }, { name: "snare", note: 999 }]);
   check("drums-normalize", parsedDrums.length === 2 && parsedDrums[0].id === 5 && parsedDrums[0].enabled === false && parsedDrums[1].note === null && parsedDrums[1].enabled === true && parsedDrums[1].id !== 5);
   check("drums-empty", normalizeDrums([]).length === 0);
+  const volumeDrums = normalizeDrums([{ volume: 150 }, { volume: -5 }, { volume: 999 }, {}]);
+  check("drum-volume", volumeDrums[0].volume === 150 && volumeDrums[1].volume === 0 && volumeDrums[2].volume === 200 && volumeDrums[3].volume === 100 && normalizeVolume("bad") === 100);
+  check("play-volume", scaledVelocity(80, 100) === 80 && scaledVelocity(100, 50) === 50 && scaledVelocity(100, 200) === 127 && scaledVelocity(100, 0) === 0 && scaledVelocity(1, 5) === 1);
+  check("replay-correction-setting", parseSettings(JSON.stringify({ replayCorrection: false })).replayCorrection === false && parseSettings("{}").replayCorrection === true);
   const fileDrums = parseDrumsFile(JSON.stringify([{ id: 7, name: "kick", note: 36, enabled: false }]));
   check("drums-file", fileDrums && fileDrums.length === 1 && fileDrums[0].id === 7 && fileDrums[0].enabled === false);
   check("drums-file-empty", parseDrumsFile("[]").length === 0);
@@ -2178,8 +2316,14 @@ settingsBtn.addEventListener("click", () => {
   renderDrumList();
   settingsDialog.showModal();
 });
+replayCorrectionInput.addEventListener("change", () => {
+  replayCorrection = replayCorrectionInput.checked;
+  saveSettings();
+  renderDrumList();
+});
 closeSettingsBtn.addEventListener("click", () => settingsDialog.close());
 settingsDialog.addEventListener("close", () => {
+  saveSettings();
   if (roster.cancelLearn()) updateLearnStatus();
 });
 settingsDialog.addEventListener("click", (e) => {
@@ -2293,6 +2437,8 @@ document.addEventListener("visibilitychange", () => {
 
 restoreLastFileHandle();
 const initialSettings = SettingsStore.load();
+replayCorrection = initialSettings.replayCorrection;
+replayCorrectionInput.checked = replayCorrection;
 setBpm(initialSettings.bpm, false);
 roster = new DrumRoster(initialSettings.drums, initialSettings.selectedDrumId);
 updateSpanLabel(timeline.spanSec);
