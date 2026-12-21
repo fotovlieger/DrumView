@@ -1303,29 +1303,73 @@ function drawLanes(view) {
 }
 
 function drawMarkers(view) {
-  const { ctx, laneByNote, laneH, axisH, t0, viewEnd, spanMs, plotLeft, plotW } = view;
+  const { ctx, laneByNote, laneH, axisH, t0, viewEnd, spanMs, plotLeft, plotW, visibleDrums } = view;
   const { pad, maxHeight } = markerMetrics(laneH);
   const start = eventRing.lowerBound(t0);
   const end = eventRing.upperBound(viewEnd);
   if (start >= end) return;
   const { times, notes, vels, head, capacity } = eventRing;
+  const intervalFont = Math.max(7, Math.min(11, laneH * 0.72));
+  const prevTime = new Float64Array(visibleDrums.length);
+  const hasPrev = new Uint8Array(visibleDrums.length);
+  const labels = [];
+  ctx.font = intervalFont + "px system-ui, sans-serif";
+  ctx.textAlign = "center";
   let slot = head + start;
   if (slot >= capacity) slot -= capacity;
   for (let i = start; i < end; i++) {
     const note = notes[slot];
     const lane = laneByNote.get(note);
     if (lane !== undefined) {
+      const t = times[slot];
       const laneTop = axisH + lane * laneH;
       const base = laneTop + laneH - pad;
       const vel = Math.max(1, Math.min(127, vels[slot]));
       const height = Math.max(1, (vel / 127) * maxHeight);
-      const x = timeToX(times[slot], t0, spanMs, plotLeft, plotW);
+      const x = timeToX(t, t0, spanMs, plotLeft, plotW);
       ctx.fillStyle = colorFor(note);
       ctx.fillRect(x - EVENT_BAR_WIDTH / 2, base - height, EVENT_BAR_WIDTH, height);
+      if (hasPrev[lane]) {
+        const prevX = timeToX(prevTime[lane], t0, spanMs, plotLeft, plotW);
+        const text = hitIntervalText(prevTime[lane], t);
+        const textWidth = ctx.measureText(text).width;
+        if (x - prevX >= textWidth + 18) {
+          labels.push({ x: (prevX + x) / 2, y: base, text, prevX, nextX: x, half: textWidth / 2 });
+        }
+      }
+      hasPrev[lane] = 1;
+      prevTime[lane] = t;
     }
     slot++;
     if (slot === capacity) slot = 0;
   }
+  if (!labels.length) return;
+  ctx.font = intervalFont + "px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  const arrowYOffset = intervalFont / 2;
+  ctx.strokeStyle = "#8b949e";
+  ctx.beginPath();
+  for (const label of labels) {
+    addArrowPath(ctx, label.x - label.half - 1, label.prevX + EVENT_BAR_WIDTH / 2 + 3, label.y - arrowYOffset);
+    addArrowPath(ctx, label.x + label.half + 1, label.nextX - EVENT_BAR_WIDTH / 2 - 3, label.y - arrowYOffset);
+  }
+  ctx.stroke();
+  ctx.textBaseline = "bottom";
+  ctx.fillStyle = "#8b949e";
+  for (const label of labels) ctx.fillText(label.text, label.x, label.y);
+}
+
+function addArrowPath(ctx, fromX, toX, y) {
+  const dir = toX >= fromX ? 1 : -1;
+  ctx.moveTo(fromX, y);
+  ctx.lineTo(toX, y);
+  ctx.moveTo(toX - dir * 3, y - 2);
+  ctx.lineTo(toX, y);
+  ctx.lineTo(toX - dir * 3, y + 2);
+}
+
+function hitIntervalText(prevT, t) {
+  return String(Math.round(t - prevT));
 }
 
 function drawEdge(view) {
@@ -1379,7 +1423,7 @@ function draw() {
     frame.cssW = cssW;
     frame.cssH = cssH;
     frame.axisH = 22;
-    frame.laneH = Math.max(1, cssH - 22) / visibleDrums.length;
+    frame.laneH = Math.min(CM_PX, Math.max(1, cssH - 22) / visibleDrums.length);
     frame.labelW = geo.labelW;
     frame.plotLeft = geo.plotLeft;
     frame.plotRight = geo.plotRight;
@@ -1463,6 +1507,10 @@ function selftest() {
   check("marker-height", largeMarker.maxHeight === CM_PX && Math.abs(smallMarker.maxHeight - 14.4) < 1e-9);
   check("bpm-clamp", clampBpm(0) === MIN_BPM && clampBpm(9999) === MAX_BPM && clampBpm(80) === 80);
   check("time-x", timeToX(11000, 10000, 10000, 100, 1000) === 200 && timeToX(20000, 10000, 10000, 100, 1000) === 1100);
+  check("hit-interval", hitIntervalText(1000.4, 1234.6) === "234" && hitIntervalText(1000, 1000) === "0");
+  const arrowPath = [];
+  addArrowPath({ moveTo: (x, y) => arrowPath.push([x, y]), lineTo: (x, y) => arrowPath.push([x, y]) }, 5, 10, 20);
+  check("arrow-path", arrowPath.length === 5 && arrowPath[1][0] === 10 && arrowPath[2][1] === 18 && arrowPath[4][1] === 22);
   check("zoom-anchor", zoomedEnd(10000, 10000, 0.25, 5000) === 6250);
   if (failures.length) {
     document.body.insertAdjacentHTML("beforeend", '<pre style="position:fixed;left:8px;bottom:8px;z-index:9;margin:0;padding:8px;background:#3d1417;color:#ffb3ba;font:12px monospace">' + failures.join("\n") + "</pre>");
