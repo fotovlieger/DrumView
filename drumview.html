@@ -331,17 +331,6 @@ let wakeLock = null;
 let bpm = DEFAULT_BPM;
 let timeUnit = "seconds";
 let lastFileHandle = null;
-let timeMarkers = [];
-let markerLabelRects = [];
-let selectedMarkers = [];
-let editingMarkerIndex = null;
-let metronomeOn = false;
-let metronomeTimer = null;
-let metronomeNextT = null;
-let metronomeNextIndex = 0;
-let metronomeOrigin = null;
-let metronomeBeatMs = 0;
-let audioCtx = null;
 
 function parseHit(data) {
   if (!data || data.length < 3) return null;
@@ -385,19 +374,22 @@ function normalizeDrums(list) {
   return result;
 }
 
-function parseDrumsFile(raw) {
-  let data;
+function parseJson(raw) {
   try {
-    data = JSON.parse(raw);
+    return JSON.parse(raw);
   } catch (_) {
     return null;
   }
-  if (!Array.isArray(data)) return null;
-  return normalizeDrums(data);
 }
 
-function buildSession(ring, drums, tempo, markers = [], selected = []) {
+function parseDrumsFile(raw) {
+  const data = parseJson(raw);
+  return Array.isArray(data) ? normalizeDrums(data) : null;
+}
+
+function buildSession(ring, drums, tempo, markerSet) {
   const events = [];
+  const markers = markerSet ? markerSet.markers : [];
   const base = ring.count ? ring.timeAt(0) : (markers.length ? Math.min(...markers.map((m) => m.t)) : 0);
   if (ring.count) {
     for (let i = 0; i < ring.count; i++) {
@@ -412,18 +404,13 @@ function buildSession(ring, drums, tempo, markers = [], selected = []) {
   const markerList = markers.map((m) => ({
     t: Math.round((m.t - base) * 1000) / 1000,
     label: m.label || "",
-    selected: selected.includes(m)
+    selected: markerSet ? markerSet.isSelected(m) : false
   }));
   return { format: "drumview-session", version: 1, bpm: tempo, drums, events, markers: markerList };
 }
 
 function parseSessionFile(raw) {
-  let data;
-  try {
-    data = JSON.parse(raw);
-  } catch (_) {
-    return null;
-  }
+  const data = parseJson(raw);
   if (!data || typeof data !== "object" || !Array.isArray(data.events)) return null;
   const events = [];
   for (const ev of data.events) {
@@ -571,7 +558,7 @@ function beatLengthMs(tempo) {
 }
 
 function measureLengthMs(tempo) {
-  return (60000 / tempo) * BEATS_PER_MEASURE;
+  return beatLengthMs(tempo) * BEATS_PER_MEASURE;
 }
 
 function markerMetrics(laneH) {
@@ -588,26 +575,21 @@ function measureStep(spanMs, measureLength) {
 }
 
 function parseSettings(raw) {
-  if (!raw) return null;
-  try {
-    const data = JSON.parse(raw);
-    if (!data || typeof data !== "object") return null;
-    const drums = Array.isArray(data.drums) ? normalizeDrums(data.drums) : defaultDrums();
-    for (const drum of drums) {
-      if (drum.name === "open hh" && drum.note === 46 && !drums.some((other) => other !== drum && other.note === 42)) {
-        drum.name = "closed hh";
-        drum.note = 42;
-      }
+  const data = parseJson(raw);
+  if (!data || typeof data !== "object") return null;
+  const drums = Array.isArray(data.drums) ? normalizeDrums(data.drums) : defaultDrums();
+  for (const drum of drums) {
+    if (drum.name === "open hh" && drum.note === 46 && !drums.some((other) => other !== drum && other.note === 42)) {
+      drum.name = "closed hh";
+      drum.note = 42;
     }
-    return {
-      bpm: Number.isFinite(data.bpm) ? clampBpm(data.bpm) : DEFAULT_BPM,
-      drums,
-      selectedDrumId: Number.isInteger(data.selectedDrumId) && drums.some((d) => d.id === data.selectedDrumId) ? data.selectedDrumId : null,
-      savedAt: Number.isFinite(data.savedAt) ? data.savedAt : 0
-    };
-  } catch (_) {
-    return null;
   }
+  return {
+    bpm: Number.isFinite(data.bpm) ? clampBpm(data.bpm) : DEFAULT_BPM,
+    drums,
+    selectedDrumId: Number.isInteger(data.selectedDrumId) && drums.some((d) => d.id === data.selectedDrumId) ? data.selectedDrumId : null,
+    savedAt: Number.isFinite(data.savedAt) ? data.savedAt : 0
+  };
 }
 
 function readStorageSettings(storageName) {
@@ -850,7 +832,76 @@ class Timeline {
   }
 }
 
+class MarkerSet {
+  constructor() {
+    this.markers = [];
+    this.selected = [];
+    this.labelRects = [];
+    this.editingIndex = null;
+  }
+
+  clear() {
+    this.markers = [];
+    this.selected = [];
+    this.labelRects = [];
+    this.editingIndex = null;
+  }
+
+  add(t, label = "") {
+    const marker = { t, label };
+    this.markers.push(marker);
+    return marker;
+  }
+
+  removeAt(index) {
+    const marker = this.markers[index];
+    if (!marker) return null;
+    this.markers.splice(index, 1);
+    const selectedIndex = this.selected.indexOf(marker);
+    if (selectedIndex >= 0) this.selected.splice(selectedIndex, 1);
+    return marker;
+  }
+
+  isSelected(marker) {
+    return this.selected.includes(marker);
+  }
+
+  toggleSelection(marker) {
+    const index = this.selected.indexOf(marker);
+    if (index >= 0) {
+      this.selected.splice(index, 1);
+      return;
+    }
+    if (this.selected.length >= 2) this.selected.shift();
+    this.selected.push(marker);
+  }
+
+  load(markers, offset = 0) {
+    this.markers = markers.map((m) => ({ t: m.t + offset, label: m.label }));
+    this.selected = [];
+    for (let i = 0; i < markers.length && this.selected.length < 2; i++) {
+      if (markers[i].selected) this.selected.push(this.markers[i]);
+    }
+    this.labelRects = [];
+    this.editingIndex = null;
+  }
+
+  nearestIndex(clickX, t0, spanMs, plotLeft, plotW, maxPx) {
+    let bestIndex = -1;
+    let bestDist = maxPx + 1;
+    for (let i = 0; i < this.markers.length; i++) {
+      const dist = Math.abs(timeToX(this.markers[i].t, t0, spanMs, plotLeft, plotW) - clickX);
+      if (dist <= maxPx && dist < bestDist) {
+        bestDist = dist;
+        bestIndex = i;
+      }
+    }
+    return bestIndex;
+  }
+}
+
 const timeline = new Timeline();
+const markerSet = new MarkerSet();
 
 function dataExtentTimes(ring, markers) {
   let first = Infinity;
@@ -867,7 +918,7 @@ function dataExtentTimes(ring, markers) {
 }
 
 function zoomToExtent() {
-  const extent = dataExtentTimes(eventRing, timeMarkers);
+  const extent = dataExtentTimes(eventRing, markerSet.markers);
   if (!extent) return;
   timeline.setSpan((extent.last - extent.first) / 1000);
   const spanMs = timeline.spanMs();
@@ -1095,8 +1146,7 @@ function addDrum() {
   }
 }
 
-function rememberFileHandle(handle) {
-  lastFileHandle = handle;
+function withHandleStore(mode, action) {
   try {
     const request = indexedDB.open("drumview", 1);
     request.onupgradeneeded = () => request.result.createObjectStore("handles");
@@ -1104,10 +1154,7 @@ function rememberFileHandle(handle) {
     request.onsuccess = () => {
       const db = request.result;
       try {
-        const tx = db.transaction("handles", "readwrite");
-        tx.objectStore("handles").put(handle, "last");
-        tx.oncomplete = () => db.close();
-        tx.onerror = () => db.close();
+        action(db.transaction("handles", mode), db);
       } catch (_) {
         db.close();
       }
@@ -1115,26 +1162,24 @@ function rememberFileHandle(handle) {
   } catch (_) {}
 }
 
+function rememberFileHandle(handle) {
+  lastFileHandle = handle;
+  withHandleStore("readwrite", (tx, db) => {
+    tx.oncomplete = () => db.close();
+    tx.onerror = () => db.close();
+    tx.objectStore("handles").put(handle, "last");
+  });
+}
+
 function restoreLastFileHandle() {
-  try {
-    const request = indexedDB.open("drumview", 1);
-    request.onupgradeneeded = () => request.result.createObjectStore("handles");
-    request.onerror = () => {};
-    request.onsuccess = () => {
-      const db = request.result;
-      try {
-        const tx = db.transaction("handles", "readonly");
-        const get = tx.objectStore("handles").get("last");
-        get.onsuccess = () => {
-          if (get.result) lastFileHandle = get.result;
-          db.close();
-        };
-        get.onerror = () => db.close();
-      } catch (_) {
-        db.close();
-      }
+  withHandleStore("readonly", (tx, db) => {
+    const get = tx.objectStore("handles").get("last");
+    get.onsuccess = () => {
+      if (get.result) lastFileHandle = get.result;
+      db.close();
     };
-  } catch (_) {}
+    get.onerror = () => db.close();
+  });
 }
 
 async function pickFileToSave(options) {
@@ -1240,11 +1285,7 @@ function importSessionText(raw, fileName) {
   const base = liveNow - lastRel;
   eventRing.clear();
   for (const ev of session.events) eventRing.push(base + ev.t, ev.note, ev.vel);
-  timeMarkers = session.markers.map((m) => ({ t: base + m.t, label: m.label }));
-  selectedMarkers = [];
-  for (let i = 0; i < timeMarkers.length && selectedMarkers.length < 2; i++) {
-    if (session.markers[i].selected) selectedMarkers.push(timeMarkers[i]);
-  }
+  markerSet.load(session.markers, base);
   const markerFirst = markerTimes.length ? Math.min(...markerTimes) : 0;
   timeline.loadSession(base + Math.min(0, markerFirst), base + lastRel);
   timeline.setSpan(sessionExtentMs(eventLast, markerFirst, markerLast) / 1000);
@@ -1263,7 +1304,7 @@ function sessionFileName() {
 }
 
 async function saveSession() {
-  const data = buildSession(eventRing, roster.drums, bpm, timeMarkers, selectedMarkers);
+  const data = buildSession(eventRing, roster.drums, bpm, markerSet);
   const savedName = await saveTextFile(sessionFileName(), JSON.stringify(data, null, 2), SESSION_FILE_TYPES);
   if (savedName) lastEl.textContent = "Saved session to " + savedName;
 }
@@ -1332,75 +1373,90 @@ function onMidiMessage(e) {
   lastEl.textContent = "Note " + hit.note + "  Vel " + hit.vel;
 }
 
-function scheduleMetronomeClick(audioTime, accent) {
-  const osc = audioCtx.createOscillator();
-  const gain = audioCtx.createGain();
-  osc.type = "square";
-  osc.frequency.value = accent ? 1600 : 1000;
-  gain.gain.setValueAtTime(0.0001, audioTime);
-  gain.gain.exponentialRampToValueAtTime(accent ? 0.22 : 0.12, audioTime + 0.002);
-  gain.gain.exponentialRampToValueAtTime(0.0001, audioTime + 0.045);
-  osc.connect(gain);
-  gain.connect(audioCtx.destination);
-  osc.start(audioTime);
-  osc.stop(audioTime + 0.05);
-}
-
-function metronomeTick() {
-  if (!metronomeOn || !audioCtx || audioCtx.state !== "running") return;
-  if (timeline.paused) {
-    metronomeNextT = null;
-    return;
+class Metronome {
+  constructor(button) {
+    this.button = button;
+    this.ctx = null;
+    this.timer = null;
+    this.nextT = null;
+    this.nextIndex = 0;
+    this.origin = null;
+    this.beatMs = 0;
+    this.running = false;
   }
-  const origin = timeline.origin;
-  if (origin === null) return;
-  const nowT = timeline.now();
-  const beatMs = beatLengthMs(bpm);
-  if (metronomeNextT === null || metronomeNextT < nowT - 1 || origin !== metronomeOrigin || beatMs !== metronomeBeatMs) {
-    metronomeOrigin = origin;
-    metronomeBeatMs = beatMs;
-    metronomeNextIndex = nextBeatIndex(nowT, origin, beatMs);
-    metronomeNextT = origin + metronomeNextIndex * beatMs;
-  }
-  while (metronomeNextT <= nowT + 100) {
-    const delaySec = Math.max(0, (metronomeNextT - nowT) / 1000);
-    scheduleMetronomeClick(audioCtx.currentTime + delaySec, metronomeNextIndex % BEATS_PER_MEASURE === 0);
-    metronomeNextT += beatMs;
-    metronomeNextIndex++;
-  }
-}
 
-function updateMetronomeButton() {
-  metronomeBtn.classList.toggle("active", metronomeOn);
-  metronomeBtn.setAttribute("aria-pressed", String(metronomeOn));
-}
+  scheduleClick(audioTime, accent) {
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = "square";
+    osc.frequency.value = accent ? 1600 : 1000;
+    gain.gain.setValueAtTime(0.0001, audioTime);
+    gain.gain.exponentialRampToValueAtTime(accent ? 0.22 : 0.12, audioTime + 0.002);
+    gain.gain.exponentialRampToValueAtTime(0.0001, audioTime + 0.045);
+    osc.connect(gain);
+    gain.connect(this.ctx.destination);
+    osc.start(audioTime);
+    osc.stop(audioTime + 0.05);
+  }
 
-async function toggleMetronome() {
-  if (metronomeOn) {
-    metronomeOn = false;
-    if (metronomeTimer !== null) {
-      clearInterval(metronomeTimer);
-      metronomeTimer = null;
+  tick() {
+    if (!this.running || !this.ctx || this.ctx.state !== "running") return;
+    if (timeline.paused) {
+      this.nextT = null;
+      return;
     }
-    metronomeNextT = null;
-    updateMetronomeButton();
-    if (audioCtx) audioCtx.suspend();
-    return;
+    const origin = timeline.origin;
+    if (origin === null) return;
+    const nowT = timeline.now();
+    const beatMs = beatLengthMs(bpm);
+    if (this.nextT === null || this.nextT < nowT - 1 || origin !== this.origin || beatMs !== this.beatMs) {
+      this.origin = origin;
+      this.beatMs = beatMs;
+      this.nextIndex = nextBeatIndex(nowT, origin, beatMs);
+      this.nextT = origin + this.nextIndex * beatMs;
+    }
+    while (this.nextT <= nowT + 100) {
+      const delaySec = Math.max(0, (this.nextT - nowT) / 1000);
+      this.scheduleClick(this.ctx.currentTime + delaySec, this.nextIndex % BEATS_PER_MEASURE === 0);
+      this.nextT += beatMs;
+      this.nextIndex++;
+    }
   }
-  const AudioCtor = window.AudioContext || window.webkitAudioContext;
-  if (!AudioCtor) {
-    setStatus("Audio is not supported here.", true);
-    return;
+
+  updateButton() {
+    this.button.classList.toggle("active", this.running);
+    this.button.setAttribute("aria-pressed", String(this.running));
   }
-  if (!audioCtx) audioCtx = new AudioCtor();
-  if (audioCtx.state === "suspended") await audioCtx.resume();
-  timeline.ensureOrigin();
-  metronomeOn = true;
-  metronomeNextT = null;
-  updateMetronomeButton();
-  metronomeTimer = setInterval(metronomeTick, 25);
-  metronomeTick();
+
+  async toggle() {
+    if (this.running) {
+      this.running = false;
+      if (this.timer !== null) {
+        clearInterval(this.timer);
+        this.timer = null;
+      }
+      this.nextT = null;
+      this.updateButton();
+      if (this.ctx) this.ctx.suspend();
+      return;
+    }
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor) {
+      setStatus("Audio is not supported here.", true);
+      return;
+    }
+    if (!this.ctx) this.ctx = new AudioCtor();
+    if (this.ctx.state === "suspended") await this.ctx.resume();
+    timeline.ensureOrigin();
+    this.running = true;
+    this.nextT = null;
+    this.updateButton();
+    this.timer = setInterval(() => this.tick(), 25);
+    this.tick();
+  }
 }
+
+const metronome = new Metronome(metronomeBtn);
 
 async function requestWakeLock() {
   if (!("wakeLock" in navigator) || document.visibilityState !== "visible") return;
@@ -1616,41 +1672,10 @@ function nearestNoteTime(events, clickX, fallbackT, t0, spanMs, plotLeft, plotW,
   return bestT === null ? fallbackT : bestT;
 }
 
-function nearestMarkerIndex(markers, clickX, t0, spanMs, plotLeft, plotW, maxPx) {
-  let bestIndex = -1;
-  let bestDist = maxPx + 1;
-  for (let i = 0; i < markers.length; i++) {
-    const dist = Math.abs(timeToX(markers[i].t, t0, spanMs, plotLeft, plotW) - clickX);
-    if (dist <= maxPx && dist < bestDist) {
-      bestDist = dist;
-      bestIndex = i;
-    }
-  }
-  return bestIndex;
-}
-
-function removeMarkerAt(index) {
-  const marker = timeMarkers[index];
-  if (!marker) return;
-  timeMarkers.splice(index, 1);
-  const selectedIndex = selectedMarkers.indexOf(marker);
-  if (selectedIndex >= 0) selectedMarkers.splice(selectedIndex, 1);
-}
-
-function toggleMarkerSelection(selection, marker) {
-  const index = selection.indexOf(marker);
-  if (index >= 0) {
-    selection.splice(index, 1);
-    return;
-  }
-  if (selection.length >= 2) selection.shift();
-  selection.push(marker);
-}
-
 function openMarkerEditor(index) {
-  const marker = timeMarkers[index];
+  const marker = markerSet.markers[index];
   if (!marker) return;
-  editingMarkerIndex = index;
+  markerSet.editingIndex = index;
   markerLabelInput.value = marker.label || formatMarkerLabel(marker.t, timeline.origin);
   markerDialog.showModal();
   markerLabelInput.focus();
@@ -1664,9 +1689,9 @@ function placeTimeMarker(clientX, clientY, deleteModifier) {
   const cssW = canvas.clientWidth;
   const geo = plotGeometry(cssW);
   if (x < geo.plotLeft || x > geo.plotRight || y < AXIS_H) return;
-  for (const rect of markerLabelRects) {
-    if (x < rect.x || x > rect.x + rect.w || y < rect.y || y > rect.y + rect.h) continue;
-    openMarkerEditor(rect.index);
+  for (const labelRect of markerSet.labelRects) {
+    if (x < labelRect.x || x > labelRect.x + labelRect.w || y < labelRect.y || y > labelRect.y + labelRect.h) continue;
+    openMarkerEditor(labelRect.index);
     return;
   }
   timeline.ensureOrigin();
@@ -1678,10 +1703,10 @@ function placeTimeMarker(clientX, clientY, deleteModifier) {
   const labelY = AXIS_H + lanes.visible.length * geo.laneH + MARKER_LABEL_DROP_PX - geo.laneH / 2;
   const lineEnd = Math.min(canvas.clientHeight, labelY);
   if (y <= lineEnd) {
-    const hitIndex = nearestMarkerIndex(timeMarkers, x, t0, spanMs, geo.plotLeft, geo.plotW, MARKER_CLICK_PX);
+    const hitIndex = markerSet.nearestIndex(x, t0, spanMs, geo.plotLeft, geo.plotW, MARKER_CLICK_PX);
     if (hitIndex >= 0) {
-      if (deleteModifier) removeMarkerAt(hitIndex);
-      else toggleMarkerSelection(selectedMarkers, timeMarkers[hitIndex]);
+      if (deleteModifier) markerSet.removeAt(hitIndex);
+      else markerSet.toggleSelection(markerSet.markers[hitIndex]);
       return;
     }
   }
@@ -1696,7 +1721,7 @@ function placeTimeMarker(clientX, clientY, deleteModifier) {
       x, t, t0, spanMs, geo.plotLeft, geo.plotW, lanes.byNote, lane
     );
   }
-  timeMarkers.push({ t: snapped, label: "" });
+  markerSet.add(snapped);
 }
 
 function formatMarkerLabel(t, origin) {
@@ -1708,19 +1733,20 @@ function markerIntervalText(a, b) {
 }
 
 function drawTimeMarkers(view) {
-  markerLabelRects = [];
-  if (!timeMarkers.length) return;
+  const labelRects = markerSet.labelRects;
+  labelRects.length = 0;
+  if (!markerSet.markers.length) return;
   const { ctx, cssW, cssH, t0, viewEnd, spanMs, plotLeft, plotRight, plotW, axisH, laneH, visibleDrums } = view;
   const origin = timeline.origin;
   const labelY = axisH + visibleDrums.length * laneH + MARKER_LABEL_DROP_PX - laneH / 2;
   const lineEnd = Math.min(cssH, labelY);
   const visible = [];
-  for (let i = 0; i < timeMarkers.length; i++) {
-    const marker = timeMarkers[i];
+  for (let i = 0; i < markerSet.markers.length; i++) {
+    const marker = markerSet.markers[i];
     if (marker.t < t0 || marker.t > viewEnd) continue;
     const x = timeToX(marker.t, t0, spanMs, plotLeft, plotW);
     if (x < plotLeft || x > plotRight) continue;
-    visible.push({ x, t: marker.t, source: marker, index: i, selected: selectedMarkers.includes(marker) });
+    visible.push({ x, t: marker.t, source: marker, index: i, selected: markerSet.isSelected(marker) });
   }
   if (!visible.length) return;
   for (const selectedPass of [false, true]) {
@@ -1743,14 +1769,14 @@ function drawTimeMarkers(view) {
     marker.width = ctx.measureText(marker.text).width;
     marker.labelX = Math.max(marker.width / 2 + 2, Math.min(cssW - marker.width / 2 - 2, marker.x));
     const rect = { x: marker.labelX - marker.width / 2 - 2, y: labelY - 7, w: marker.width + 4, h: 14, index: marker.index };
-    if (markerLabelRects.some((drawn) => rect.x < drawn.x + drawn.w && rect.x + rect.w > drawn.x && rect.y < drawn.y + drawn.h && rect.y + rect.h > drawn.y)) continue;
+    if (labelRects.some((drawn) => rect.x < drawn.x + drawn.w && rect.x + rect.w > drawn.x && rect.y < drawn.y + drawn.h && rect.y + rect.h > drawn.y)) continue;
     ctx.fillStyle = "#0d1117";
     ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
     ctx.strokeStyle = marker.selected ? "rgba(242,204,96,0.9)" : "rgba(240,136,62,0.7)";
     ctx.strokeRect(rect.x + 0.5, rect.y + 0.5, rect.w - 1, rect.h - 1);
     ctx.fillStyle = marker.selected ? MARKER_SELECTED_COLOR : MARKER_COLOR;
     ctx.fillText(marker.text, marker.labelX, labelY);
-    markerLabelRects.push(rect);
+    labelRects.push(rect);
   }
   const deltaY = labelY - 9;
   const pending = [];
@@ -1874,8 +1900,11 @@ function selftest() {
   testSessionRing.push(5000.4, 36, 100);
   testSessionRing.push(5750.7, 38, 90);
   const markerBase = testSessionRing.timeAt(0);
-  const sessionMarkers = [{ t: markerBase + 500, label: "" }, { t: markerBase + 1250, label: "chorus" }];
-  const testSession = buildSession(testSessionRing, defaultDrums(), 80, sessionMarkers, [sessionMarkers[1]]);
+  const sessionMarkers = new MarkerSet();
+  sessionMarkers.add(markerBase + 500);
+  const chorusMarker = sessionMarkers.add(markerBase + 1250, "chorus");
+  sessionMarkers.toggleSelection(chorusMarker);
+  const testSession = buildSession(testSessionRing, defaultDrums(), 80, sessionMarkers);
   check("session-build", testSession.bpm === 80 && testSession.events.length === 2 && testSession.events[0].t === 0 && testSession.events[1].t === 750 && testSession.markers.length === 2 && testSession.markers[0].t === 500 && testSession.markers[1].t === 1250 && testSession.markers[1].label === "chorus" && testSession.markers[0].selected === false && testSession.markers[1].selected === true);
   const parsedSession = parseSessionFile(JSON.stringify({ bpm: 90, drums: [{ id: 1, name: "snare", note: 38, enabled: true }], events: [{ t: 1000, note: 38, vel: 100 }, { t: 1500, note: 36, vel: 80 }] }));
   check("session-parse", parsedSession && parsedSession.bpm === 90 && parsedSession.drums.length === 1 && parsedSession.events.length === 2 && parsedSession.events[0].t === 0 && parsedSession.events[1].t === 500 && parsedSession.markers.length === 0);
@@ -1929,18 +1958,24 @@ function selftest() {
   const snapEvents = [{ t: 11000, note: 36 }, { t: 12000, note: 38 }];
   check("marker-snap", nearestNoteTime(snapEvents, 203, 11030, 10000, 10000, 100, 1000, snapMap, 0) === 11000 && nearestNoteTime(snapEvents, 203, 11030, 10000, 10000, 100, 1000, snapMap, 1) === 11030 && nearestNoteTime(snapEvents, 206, 11060, 10000, 10000, 100, 1000, snapMap, 0) === 11000 && nearestNoteTime(snapEvents, 207, 11070, 10000, 10000, 100, 1000, snapMap, 0) === 11070 && nearestNoteTime(snapEvents, 304, 12040, 10000, 10000, 100, 1000, snapMap, 0) === 12040 && nearestNoteTime(snapEvents, 304, 12040, 10000, 10000, 100, 1000, snapMap, 1) === 12000);
   check("marker-label", formatMarkerLabel(5000, 1000) === "4.000" && formatMarkerLabel(5000, null) === "0.000");
-  check("marker-delete", nearestMarkerIndex([{ t: 10000 }, { t: 12000 }], 303, 10000, 10000, 100, 1000, MARKER_CLICK_PX) === 1 && nearestMarkerIndex([{ t: 10000 }, { t: 12000 }], 305, 10000, 10000, 100, 1000, MARKER_CLICK_PX) === -1);
+  const nearMarkers = new MarkerSet();
+  nearMarkers.add(10000);
+  nearMarkers.add(12000);
+  check("marker-delete", nearMarkers.nearestIndex(303, 10000, 10000, 100, 1000, MARKER_CLICK_PX) === 1 && nearMarkers.nearestIndex(305, 10000, 10000, 100, 1000, MARKER_CLICK_PX) === -1);
   check("marker-interval", markerIntervalText(10000, 11250) === "1.250");
-  const selection = [];
-  const markerA = {};
-  const markerB = {};
-  const markerC = {};
-  toggleMarkerSelection(selection, markerA);
-  toggleMarkerSelection(selection, markerB);
-  toggleMarkerSelection(selection, markerC);
-  check("marker-select-max", selection.length === 2 && !selection.includes(markerA) && selection.includes(markerB) && selection.includes(markerC));
-  toggleMarkerSelection(selection, markerB);
-  check("marker-deselect", selection.length === 1 && selection[0] === markerC);
+  const selectionSet = new MarkerSet();
+  const markerA = selectionSet.add(0);
+  const markerB = selectionSet.add(100);
+  const markerC = selectionSet.add(200);
+  selectionSet.toggleSelection(markerA);
+  selectionSet.toggleSelection(markerB);
+  selectionSet.toggleSelection(markerC);
+  check("marker-select-max", selectionSet.selected.length === 2 && !selectionSet.isSelected(markerA) && selectionSet.isSelected(markerB) && selectionSet.isSelected(markerC));
+  selectionSet.toggleSelection(markerB);
+  check("marker-deselect", selectionSet.selected.length === 1 && selectionSet.isSelected(markerC) && !selectionSet.isSelected(markerB));
+  const loadedMarkers = new MarkerSet();
+  loadedMarkers.load([{ t: 10, label: "a", selected: false }, { t: 20, label: "b", selected: true }], 100);
+  check("marker-load", loadedMarkers.markers[0].t === 110 && loadedMarkers.markers[1].label === "b" && loadedMarkers.isSelected(loadedMarkers.markers[1]) && !loadedMarkers.isSelected(loadedMarkers.markers[0]));
   check("hit-interval", hitIntervalText(1000.4, 1234.6) === "0.234" && hitIntervalText(1000, 1235) === "0.235" && hitIntervalText(1000, 1000) === "0.000");
   const arrowPath = [];
   addArrowPath({ moveTo: (x, y) => arrowPath.push([x, y]), lineTo: (x, y) => arrowPath.push([x, y]) }, 5, 10, 20);
@@ -1956,11 +1991,10 @@ function selftest() {
 startBtn.addEventListener("click", () => startMidi());
 reconnectBtn.addEventListener("click", onReconnect);
 pauseBtn.addEventListener("click", togglePause);
-metronomeBtn.addEventListener("click", toggleMetronome);
+metronomeBtn.addEventListener("click", () => metronome.toggle());
 clearBtn.addEventListener("click", () => {
   eventRing.clear();
-  timeMarkers = [];
-  selectedMarkers = [];
+  markerSet.clear();
   lastEl.textContent = "";
   timeline.resetOrigin();
 });
@@ -1988,11 +2022,11 @@ settingsDialog.addEventListener("click", (e) => {
   if (e.target === settingsDialog) settingsDialog.close();
 });
 deleteMarkerBtn.addEventListener("click", () => {
-  if (editingMarkerIndex !== null) removeMarkerAt(editingMarkerIndex);
+  if (markerSet.editingIndex !== null) markerSet.removeAt(markerSet.editingIndex);
   markerDialog.close();
 });
 saveMarkerBtn.addEventListener("click", () => {
-  const marker = editingMarkerIndex === null ? null : timeMarkers[editingMarkerIndex];
+  const marker = markerSet.editingIndex === null ? null : markerSet.markers[markerSet.editingIndex];
   if (marker) marker.label = markerLabelInput.value.trim();
   markerDialog.close();
 });
@@ -2005,7 +2039,7 @@ markerLabelInput.addEventListener("keydown", (e) => {
 markerDialog.addEventListener("click", (e) => {
   if (e.target === markerDialog) markerDialog.close();
 });
-markerDialog.addEventListener("close", () => { editingMarkerIndex = null; });
+markerDialog.addEventListener("close", () => { markerSet.editingIndex = null; });
 addDrumBtn.addEventListener("click", addDrum);
 exportDrumsBtn.addEventListener("click", exportDrums);
 importDrumsBtn.addEventListener("click", importDrums);
